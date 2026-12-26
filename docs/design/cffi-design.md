@@ -399,7 +399,7 @@ c_sources = ["native/win.c"]
    （纯风格残留，导入图与顺序无关，不影响语义）。
 6. **panic 跨导出边界**：现行为 = 打印 + `abort()`（无栈展开，安全）；作为契约写进 guide，
    防止将来引入 unwind 时静默破坏导出语义。
-7. **双编译器同步**：每项都要落 `toolchain/koral-syntax`、`koralc`、`compiler-reference`
+7. **双编译器同步**：每项都要落 `compiler/koralc/syntax`、`koralc`、`compiler-reference`
    （Swift seed）、`koralfmt`、`grammar.bnf`、guide 中英两份；差分坑（seed 的 typed span 多
    `.unknown`、多错误收集分叉）→ 测试必须单失败点。
 8. **`target` 覆盖层只有 os 轴**：arch 维度的 manifest 分流（按 arch 挑 `c_sources`）不在

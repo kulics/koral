@@ -229,7 +229,7 @@ Unsafe function 'f' cannot be used as a value: call it directly or wrap it in a 
 ## 实施
 
 1. **P1 机制**(已落地 2026-11-15):两编译器(解析 / AST / sema / 诊断)+
-   `toolchain/koral-syntax`(CST / 解析 / 打印)+ koralfmt 断言 + `grammar.bnf`
+   `compiler/koralc/syntax`(CST / 解析 / 打印)+ koralfmt 断言 + `grammar.bnf`
    + 正负钉测试(25 个 `unsafe_*` 用例,含读/写全形态与子树位)。
 2. **P2 迁移**(已落地 2026-11-15):std 声明标记(内存内在 8 + `let unsafe
    foreign` 138 + String 裸指针构造 4:`from_utf8_ptr[_unchecked]` /

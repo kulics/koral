@@ -13,7 +13,7 @@ At repository root:
   "Compiler roles" below. Its removal is tracked, but not complete.
 - `std/` — standard library sources and runtime C files
 - `tests/` — shared integration cases (`compiler-cases/`) and the shared Koral test runner (`compiler-runner/`)
-- `toolchain/` — `koral` build tool, `koral-syntax` shared parser/printer package, `koralfmt` formatter, `doc` std API doc generator, VS Code extension
+- `toolchain/` — `koral` build tool, `koralc/syntax` shared parser/printer package, `koralfmt` formatter, `doc` std API doc generator, VS Code extension
 - `samples/` — sample programs
 - `docs/` — documentation, split by audience into `guide/` (language reference + normative grammar),
   `api/` (generated std API), `design/` (design decisions), `implementation/` (this guide + records).
@@ -1120,7 +1120,7 @@ Use these files as the authoritative references:
 - `tests/README.md` — unified test runner contract, flags, buckets, and rerun guidance.
 - `compiler/koral.toml`, `tests/compiler-runner/koral.toml`, `std/koral.toml` — build/package targets for the compiler-side builds.
 - `toolchain/koralfmt/test/README.md` — formatter gate: language assertions plus the corpus check, and how to run both.
-- `toolchain/koral-syntax/README.md` — the formatter's contract (the reason its gate is a gate).
+- `compiler/koralc/syntax/README.md` — the formatter's contract (the reason its gate is a gate).
 - `README.md` — top-level repo shape, prerequisites, quick start, and public contribution guidance.
 
 ### Required change workflow
@@ -1188,13 +1188,21 @@ done
 
 ### Toolchain verification
 
-`toolchain/koral-syntax` is the syntactic front end both `koralfmt` and the std
-API doc generator build on: tokenizer, CST, parser, printer, and the formatting
-contract. Neither tool scans raw text for declarations. If a change touches how
-Koral is parsed or spelled, it lands there first and both consumers follow.
+`compiler/koralc/syntax` is the canonical lossless syntactic frontend used by
+`koralfmt`, the std API doc generator and `koral-migrate`: tokenizer, CST,
+parser, printer, and the formatting contract. The module is owned by the
+compiler package rather than by a separate syntax toolchain package. Neither tool
+scans raw text for declarations. If a change touches how Koral is parsed or
+spelled, it lands here first and all consumers follow.
 
 ```bash
-for project in koral koral-syntax koralfmt doc koral-migrate; do
+"$KORAL_HOME/bin/compiler/koralc" test \
+  --package-config compiler/koral.toml \
+  --target-module koralc/syntax_test \
+  --std-config std/koral.toml \
+  --verbose
+
+for project in koral koralfmt doc koral-migrate; do
   (cd "$KORAL_HOME/toolchain/$project" &&
     "$KORAL" lint . &&
     "$KORAL" check &&
@@ -1215,7 +1223,7 @@ done
 ```
 
 The formatter's contract is why its gate can be a gate. The canonical text is
-[`../../toolchain/koral-syntax/README.md`](../../toolchain/koral-syntax/README.md); this guide does
+[`../../compiler/koralc/syntax/README.md`](../../compiler/koralc/syntax/README.md); this guide does
 not restate it. That is also where the product-binary rebuild lives — the two
 targets above are the *gate*, not a stale binary in `bin/`. Running the package
 through `koral` keeps the production and test targets on the same source graph.

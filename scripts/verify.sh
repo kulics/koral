@@ -323,7 +323,6 @@ done
 say "0b. repo hygiene: toolchain"
 for pkg in \
   toolchain/koral \
-  toolchain/koral-syntax \
   toolchain/koralfmt \
   toolchain/doc \
   toolchain/koral-migrate

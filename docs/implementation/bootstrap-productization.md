@@ -320,7 +320,7 @@ manifest 指向的 native archive 与源码 tarball 完成，不另发生成 C�
   的同样校验只依赖 archive SHA-256，不依赖平台证书；
 - `scripts/verify.sh` 仍从 Swift bootstrap 启动，只能产出 bridge 候选，尚不能证明下一版
   stage0 切换完成；
-- `koral-syntax` 已补齐 `#test(...)` metadata round-trip，focused gate 为 5/5，`koralfmt`
+- `koralc/syntax` 已补齐 `#test(...)` metadata round-trip，focused gate 为 5/5，`koralfmt`
   corpus 为 384/384；仍须在发布 commit 上重跑完整 `scripts/verify.sh`；
 - 0.5.1 正式 Release 必须从干净的 `v0.5.1` commit 生成三个 target artifact，并把最终
   checksum/provenance 固定进 Release；本地 `--allow-dirty --allow-untagged` 产物不用于发布。

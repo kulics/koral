@@ -26,7 +26,7 @@ corpus gate: 217 files checked, 0 failed
 
 `t.test(name, input, expected)` 比对格式化结果，`t.test_error_contains` 比对拒绝理由，
 `t.test_checked` 走 `format_source_checked`，**同时**断言格式化契约与幂等性
-（见 `toolchain/koral-syntax/README.md`）。
+（见 `compiler/koralc/syntax/README.md`）。
 
 覆盖面要跟语言面一起走。`koralfmt` 曾经落后于语言一整个版本——`type mutable`、
 `mutable` 约束、具名参数、默认值、`using` 新写法都解析不了，而测试还是绿的：

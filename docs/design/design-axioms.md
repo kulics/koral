@@ -24,7 +24,7 @@ Koral 的取舍判据有两条腿：**复杂度预算**（默认拒绝的类别�
 
 - **身份前提**（身份是声明的 `DefId`，名字只在解析边界/显示/C 改编合法）→ [`README.md`](README.md)「共同前提」，本文不复述。
 - **各子系统为什么这样设计** → 各子系统文档；本文只给判据。
-- **工程写法的细则正本**（拼写、排版契约）→ [`../../toolchain/koral-syntax/README.md`](../../toolchain/koral-syntax/README.md)。
+- **工程写法的细则正本**（拼写、排版契约）→ [`../../compiler/koralc/syntax/README.md`](../../compiler/koralc/syntax/README.md)。
 
 ## 方案
 
@@ -84,7 +84,7 @@ Koral 的取舍判据有两条腿：**复杂度预算**（默认拒绝的类别�
    按 DefId 重写方法表（[`../implementation/identity-matching-tracking.md`](../implementation/identity-matching-tracking.md)）。
    文档 / 实现 / 文法不一致时收敛是义务，不是三份并存。
 8. **以 koralfmt 规范工程写法。** 工程写法的正本是 formatter（`koralfmt`）的契约
-   （[`../../toolchain/koral-syntax/README.md`](../../toolchain/koral-syntax/README.md)），
+   （[`../../compiler/koralc/syntax/README.md`](../../compiler/koralc/syntax/README.md)），
    被否决的拼写靠 gate 拦截，不靠人工维护第二套规则。设计文档不复述拼写细则。
 9. **局部可推理。** 人读一段就能判：错误从表达式里走（无 `throw` / `try`，不用扫调用图）、
    求值顺序全规定、`when` 穷尽性编译器审（[`../../README.md`](../../README.md)「Why Koral

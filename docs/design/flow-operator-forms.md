@@ -276,7 +276,7 @@ grep 的传播点；生成器的漂移方向是符号，而 `?` 现在没有其�
 
 ## 实施
 
-已落地，规则在三端（koralc、Swift 编译器、共享 koral-syntax）与 koralfmt 里同批实现。
+已落地，规则在三端（koralc、Swift 编译器、共享 koralc/syntax）与 koralfmt 里同批实现。
 落地顺序、载荷作用域的实现形状、看护清单与被否的实现写法见
 [`../implementation/flow-operator-forms-implementation.md`](../implementation/flow-operator-forms-implementation.md)。
 验证走 [`../implementation/developer-guide.md`](../implementation/developer-guide.md) 的验证链。

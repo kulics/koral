@@ -24,8 +24,8 @@
 ### P1 编译器表示层（koralc + compiler-reference 双镜像）
 
 - `[]T` / `[]mutable T` 类型拼写**落五面**：koralc 解析器+AST、compiler-reference 解析器+AST、
-  `toolchain/koral-syntax`（koralfmt CST/打印/宽度估计 + doc 生成 destructures）、
-  `docs/guide/grammar.bnf`、`tests/compiler-cases/`。漏 koral-syntax 会被语料门拒收。
+  `compiler/koralc/syntax`（koralfmt CST/打印/宽度估计 + doc 生成 destructures）、
+  `docs/guide/grammar.bnf`、`tests/compiler-cases/`。漏 koralc/syntax 会被语料门拒收。
 - 类型规则：`[]mutable T → []T` 单向隐式收窄（公理 3 例外已登记）；两者非 `sendable`；
   无字面量构造。
 - 表示迁移：List/ByteBuffer/FrozenList 换块句柄（owner = 块句柄 + 修改锁；FrozenList 无锁）；
@@ -148,7 +148,7 @@
   三件入 `std/koral_runtime.*`；`tests/runtime-cases/block_sentinel_pin.c`
   进 verify.sh runtime-stress（32B 头、0/1 的高位容量、nested enter/leave、
   len/cap 不变、alloc init 契约、immortal 哨兵 no-op）。
-- **P1**：`[]T`/`[]mutable T` 五面（koralc 解析/AST/打印、种子解析/AST、koral-syntax
+- **P1**：`[]T`/`[]mutable T` 五面（koralc 解析/AST/打印、种子解析/AST、koralc/syntax
   CST/打印/宽度、grammar.bnf、compiler-cases）；选型=**std 名义 + 语法糖**
   （`TypeNode.Slice` 归约锚定 `Slice[T]`/`MutSlice[T]`，protected 拼写即可见性）；
   alloc/empty intrinsic 全链、下标 `__index_get`/`__index_slot`/`__index_range` 分派、

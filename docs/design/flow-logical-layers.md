@@ -184,7 +184,7 @@ parse_expression  := 操作数 层尾
 
 三个前端同批实现，诊断文本逐字相同：`compiler/koralc/parser/core_precedence.koral`、
 `compiler-reference/Sources/KoralCompiler/Parser/ParserExpressions.swift`、
-`toolchain/koral-syntax/parser.koral`。
+`compiler/koralc/syntax/parser.koral`。
 
 看护两侧：编译器侧有拒绝诊断、括号跨层求值、层内优先级的回归用例，formatter 侧有
 拒绝与接受断言。其中 `flow_parens_logical_in_flow_test` 断言 `(a and b) or else c`
@@ -196,7 +196,7 @@ parse_expression  := 操作数 层尾
 - [docs/design/control-flow.md](control-flow.md)
 - [docs/guide/grammar.bnf](../guide/grammar.bnf) · [document.md](../guide/document.md) ·
   [document-zh.md](../guide/document-zh.md)
-- [toolchain/koral-syntax/parser.koral](../../toolchain/koral-syntax/parser.koral)
+- [compiler/koralc/syntax/parser.koral](../../compiler/koralc/syntax/parser.koral)
 - JavaScript `??`：MDN “Nullish coalescing operator (??)”
 - C# `??`：Microsoft Learn “?? and ??= operators”
 - Swift nil-coalescing：Swift Book “Basic Operators”

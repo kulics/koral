@@ -16,7 +16,7 @@
 |---|---|
 | `compiler/koralc` | AST（`ForeignFunctionDecl`/`ForeignLetDecl` 增 `body`/`initializer`/`cname`）、parser（C 名槽位、体/初值解析、常量初值校验）、sema（导出查体、初值查型、`set_cname`、`is_ffi_compatible_type` 明确拒绝 `Rune`）、mono（体经 concrete registry、宏常量降级普通全局量、codegen 名表收 cname）、MIR（`ForeignFunction.is_definition`、`ForeignGlobalVariable.initializer`、体/初始化 work item）、codegen（导出不发 extern、静态初始化器文本、foreign 全局量用统一名表） |
 | `compiler-reference`（Swift seed） | 同上镜像：AST/ParserDeclarations/NameCollector/TypeCheckerPasses（含 `coerceLiteral`）、MonomorphizerTypeResolution、TypedAST/MIRLowerer/MIR、CodeGen（extern 门、`foreignStaticInitializerText`）、`isFfiCompatibleType` 明确拒绝 `Rune` |
-| `toolchain/koral-syntax`（koralfmt） | CST（`cname` 槽位、`ForeignFunction` 类型）、parser（C 名槽位、`foreign (…)->…` 类型——**顺手修掉存量缺口**：类型位的函数指针解析与 `is_type_start`）、printer/估长（C 名打印） |
+| `compiler/koralc/syntax`（koralfmt） | CST（`cname` 槽位、`ForeignFunction` 类型）、parser（C 名槽位、`foreign (…)->…` 类型——**顺手修掉存量缺口**：类型位的函数指针解析与 `is_type_start`）、printer/估长（C 名打印） |
 | `docs/guide/grammar.bnf` | `<let-decl>` foreign 形态 + `<c-name>` + `<foreign-constant-init>`；限定词注释同步 |
 | `docs/guide/document.md` / `document-zh.md` §6 | Foreign 函数（体定方向、C 名槽位、导出规则）+ Foreign 变量（2×2 形态、宏常量）镜像 |
 | `tests/compiler-cases` | 6 新用例（见下）；`ffi_foreign_body_error` 翻转删除 |
@@ -147,7 +147,7 @@
 |---|---|
 | `compiler/koralc` | lexer（`#` 记号）、parser（新文件 `build_cond.koral`：条件树 + 迷你文法 + 分区检查 + 选枝；`parse_program` 重排为「条目表 → 检查 → 选枝」）、`Parser` 携带构建目标原子、`is_arch_condition_atom`（与 `is_os_condition_atom` 同家） |
 | `compiler-reference`（Swift seed） | 同上镜像（新文件 `ParserBuildCond.swift`；宿主原子走 `#if os/arch` 编译期判定；**顺手修掉** `Token.===` 显式对照表缺 `.hash` 行的坑） |
-| `toolchain/koral-syntax`（koralfmt） | Token `#`、`CstItem.IfBuild` + `CstBuildCond`、解析（分支块条目循环与文件级同一套注释/空行/using 规则）、打印（条件与分支块版式）、validate 递归 |
+| `compiler/koralc/syntax`（koralfmt） | Token `#`、`CstItem.IfBuild` + `CstBuildCond`、解析（分支块条目循环与文件级同一套注释/空行/using 规则）、打印（条件与分支块版式）、validate 递归 |
 | `std` | `__koral_host_arch`（runtime，ABI 7→8）、typed `std/os.host_arch()` |
 | `docs/guide/grammar.bnf` | `<build-cond-decl>` + 迷你文法 + 分区/using 规则注释 |
 | `docs/guide/document.md` / `document-zh.md` | 「Build-Conditional Declarations / 条件编译声明」节 |
@@ -294,7 +294,7 @@ P1 原记录保留当时的实现史；其中“有值 + 非 mutable = C 宏常�
   `#if` 选取的普通 Koral 全局常量，不再伪装成可链接实体。
   这同时补出 seed 的普通全局注解字面量缺口：全局初值现在与局部 `let`
   同样走 `coerceLiteral`，整数 / 浮点宽度由注解类型确定。
-- `toolchain/koral-syntax` / `koralfmt`：同步声明判定；单槽元组的尾逗号是语法
+- `compiler/koralc/syntax` / `koralfmt`：同步声明判定；单槽元组的尾逗号是语法
   标记，打印时不再因普通列表的“去尾逗号”规则被删掉。
 - `tests/compiler-cases/cffi_c_sources_export_ok`：C 原生源文件通过
   `koral_exports.h` 读取非 mutable 初始化 foreign 变量，证明它是实际导出的 C
@@ -329,7 +329,7 @@ P1 原记录保留当时的实现史；其中“有值 + 非 mutable = C 宏常�
   codegen 仍只看到既有 literal 形态。普通全局变量在同槽位报错。
 - `std/net/ffi.koral` 的三平台 socket numeric table 改用 `#if` 内 `#let`，作为
   真实标准库消费面；原先“平台宏值复制”语义不再伪装成带初始化函数的普通全局量。
-- `toolchain/koral-syntax` 同步 CST、formatter、声明签名打印与 parser parity；
+- `compiler/koralc/syntax` 同步 CST、formatter、声明签名打印与 parser parity；
   `public #let` 的公开签名保留 `= literal`，因为字面量就是接口契约的一部分。
 - 回归面覆盖普通表达式、`is` / `when` pin、所有六类字面量、负数 / null raw subject、
   parameter / field default、foreign 静态初值、跨模块 public `#let`、

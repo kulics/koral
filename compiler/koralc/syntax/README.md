@@ -1,4 +1,4 @@
-# koral-syntax
+# `koralc/syntax` — canonical Koral syntax module
 
 The syntactic front end of Koral: tokens, the concrete syntax tree, the parser
 that builds it, the printer that spells it back out, and the contract that says
@@ -27,8 +27,8 @@ answer to "what is a declaration", and one answer to "how is it spelled".
 | `contract.koral` | what a rewrite may change, and `format_source_checked` — the entry point that proves it. |
 
 ```koral
-using "koral_syntax";                                    // everything
-using "koral_syntax" { CstParser, Printer, format_source_checked };
+using "koralc/syntax";                                    // everything
+using "koralc/syntax" { CstParser, Printer, format_source_checked };
 ```
 
 ## Parse parity with the compiler
@@ -37,7 +37,7 @@ using "koral_syntax" { CstParser, Printer, format_source_checked };
 lenient front end for a strict compiler, and it is not a strict one for a lenient
 compiler: the same program either parses on both or on neither.
 
-The reason is the formatter. If koral-syntax accepts `*T` and the compiler
+The reason is the formatter. If koralc/syntax accepts `*T` and the compiler
 rejects it, the formatter will happily rewrite source the compiler will then
 refuse — and the formatting contract cannot save you, because the contract only
 says the tokens survive, not that they were legal.
@@ -143,8 +143,12 @@ the running binary simply predates the fix, and `--check` still exits 0.
 export KORAL_HOME="$(git rev-parse --show-toplevel)"
 KORAL="$KORAL_HOME/bin/koral-tool/koral"
 
-# syntax package itself
-(cd toolchain/koral-syntax && "$KORAL" build && "$KORAL" test)
+# syntax module itself
+"$KORAL_HOME/bin/compiler/koralc" test \
+  --package-config compiler/koral.toml \
+  --target-module koralc/syntax_test \
+  --std-config std/koral.toml \
+  --verbose
 
 # formatter: language assertions + every real .koral file in the repo
 (cd toolchain/koralfmt && "$KORAL" build && "$KORAL" test)

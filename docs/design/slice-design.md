@@ -527,8 +527,8 @@ String 表示不变：`type sendable String { 块句柄, off: u32, len: u32 }` =
 [`../implementation/slice-design-implementation.md`](../implementation/slice-design-implementation.md)。
 
 - **类型拼写 `[]T` / `[]mutable T` 落五面**：koralc 解析器+AST、compiler-reference 解析器+AST、
-  `toolchain/koral-syntax`（koralfmt CST/打印/宽度估计与 doc 生成 destructures）、
-  `docs/guide/grammar.bnf`、`tests/compiler-cases/`——漏 koral-syntax 会被语料门拒收。
+  `compiler/koralc/syntax`（koralfmt CST/打印/宽度估计与 doc 生成 destructures）、
+  `docs/guide/grammar.bnf`、`tests/compiler-cases/`——漏 koralc/syntax 会被语料门拒收。
 - **运行时**：新增 strong_count 读取助手（逃逸检查用）；块 alloc intrinsic 统一
   （Control+len+cap+transient_depth 初始化，drop glue 复用现有 `__koral_Dtor`
   释放点单态化）；immortal 空块常量

@@ -131,7 +131,7 @@ koralfmt 侧：链式与绑定的往返断言 + `or else as e in` 是**良构语
   不建立 lambda 的捕获或控制边界。外层流程续接必须先用括号结束 binder。
 - `and then .member`、裸 `or else expr`、`or return`、flow/logical 分层和
   当时的 Option/Result 语义不变；它们在下一节统一收口为 map-only。
-- Koral 主编译器、冻结 seed、`koral-syntax` 与 formatter CST 同步；旧拼写保留明确的
+- Koral 主编译器、冻结 seed、`koralc/syntax` 与 formatter CST 同步；旧拼写保留明确的
   parser 迁移诊断，不保留双语法。
 
 ## 10. map-only 迁移（2026-12-06）
