@@ -394,9 +394,12 @@ def main() -> None:
             f"error: compiler version mismatch: expected {expected_version}, got {actual_version}"
         )
 
-    dirty = bool(run(["git", "status", "--porcelain"]).strip())
+    dirty = run(["git", "status", "--porcelain=v1", "--untracked-files=all"]).strip()
     if dirty and not args.allow_dirty:
-        raise SystemExit("error: worktree is dirty; release from a clean commit or pass --allow-dirty")
+        raise SystemExit(
+            "error: worktree is dirty; release from a clean commit or pass --allow-dirty:\n"
+            f"{dirty}"
+        )
 
     commit = run(["git", "rev-parse", "HEAD"]).strip()
     if args.expected_commit and commit != args.expected_commit:
