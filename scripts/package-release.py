@@ -196,9 +196,8 @@ def smoke_test(installed: Path, os_name: str, binary_name: str, clang: str, work
     env["KORAL_HOME"] = str(installed)
 
     hello = work / "hello.koral"
-    hello.write_text(
-        'let main(): Int = {\n    println("Hello, World!");\n    return 0;\n};\n',
-        encoding="utf-8",
+    hello.write_bytes(
+        'let main(): Int = {\n    println("Hello, World!");\n    return 0;\n};\n'.encode("utf-8")
     )
     output = run(
         [str(binary), "run", str(hello), "-o", str(work / "single-output")],
@@ -231,7 +230,7 @@ def smoke_test(installed: Path, os_name: str, binary_name: str, clang: str, work
 
     project = work / "project"
     project.mkdir()
-    (project / "koral.toml").write_text(
+    (project / "koral.toml").write_bytes(
         (
             "[package]\n"
             'name = "release_smoke"\n'
@@ -240,24 +239,25 @@ def smoke_test(installed: Path, os_name: str, binary_name: str, clang: str, work
             'entry = "main.koral"\n\n'
             "[modules.test]\n"
             'entry = "release_smoke_test.koral"\n'
-        ),
-        encoding="utf-8",
+        ).encode("utf-8")
     )
-    (project / "main.koral").write_text(
-        "public let answer(): Int = 42;\n"
-        "let main(): Void = println(answer().to_string());\n",
-        encoding="utf-8",
+    (project / "main.koral").write_bytes(
+        (
+            "public let answer(): Int = 42;\n"
+            "let main(): Void = println(answer().to_string());\n"
+        ).encode("utf-8")
     )
-    (project / "release_smoke_test.koral").write_text(
-        'using "std/testing" { ... };\n'
-        'using "release_smoke" { answer };\n\n'
-        "#test()\n"
-        "let release_package_test(t: Test): Result[Void] = {\n"
-        "    let _ = t;\n"
-        "    #expect(answer() == 42) or return;\n"
-        "    return pass();\n"
-        "};\n",
-        encoding="utf-8",
+    (project / "release_smoke_test.koral").write_bytes(
+        (
+            'using "std/testing" { ... };\n'
+            'using "release_smoke" { answer };\n\n'
+            "#test()\n"
+            "let release_package_test(t: Test): Result[Void] = {\n"
+            "    let _ = t;\n"
+            "    #expect(answer() == 42) or return;\n"
+            "    return pass();\n"
+            "};\n"
+        ).encode("utf-8")
     )
     run(
         [
@@ -317,7 +317,7 @@ def smoke_test(installed: Path, os_name: str, binary_name: str, clang: str, work
     project_format = work / "format-smoke"
     project_format.mkdir()
     format_source = project_format / "main.koral"
-    format_source.write_text("let main(): Int={return 42;};\n", encoding="utf-8")
+    format_source.write_bytes(b"let main(): Int={return 42;};\n")
     run(
         [str(tool_binary), "format", str(format_source)],
         cwd=project_format,
@@ -487,21 +487,22 @@ def main() -> None:
             "macos": "",
             "windows": "",
         }[os_name]
-        (package / "INSTALL.md").write_text(
-            f"# Koral {version} ({target})\n\n"
-            "Unpack this directory and invoke the bundled compiler from its root:\n\n"
-            "```text\n"
-            f"{install_command}\n"
-            "```\n\n"
-            "The compiler resolves `std/` and the C runtime from this package. Ordinary "
-            "installed use should not point those resources at a source checkout. Use "
-            "`--std-config` only when an alternate standard library is intentional.\n\n"
-            "The package also contains `bin/koral` for project operations and "
-            "`bin/koralfmt` for source formatting.\n\n"
-            "A system C compiler is required."
-            f"{platform_dependencies} Verify the Release archive against the published "
-            "checksum before installing it.\n",
-            encoding="utf-8",
+        (package / "INSTALL.md").write_bytes(
+            (
+                f"# Koral {version} ({target})\n\n"
+                "Unpack this directory and invoke the bundled compiler from its root:\n\n"
+                "```text\n"
+                f"{install_command}\n"
+                "```\n\n"
+                "The compiler resolves `std/` and the C runtime from this package. Ordinary "
+                "installed use should not point those resources at a source checkout. Use "
+                "`--std-config` only when an alternate standard library is intentional.\n\n"
+                "The package also contains `bin/koral` for project operations and "
+                "`bin/koralfmt` for source formatting.\n\n"
+                "A system C compiler is required."
+                f"{platform_dependencies} Verify the Release archive against the published "
+                "checksum before installing it.\n"
+            ).encode("utf-8")
         )
 
         packaged_binary = package / "bin" / binary_name
