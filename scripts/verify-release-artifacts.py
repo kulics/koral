@@ -118,6 +118,8 @@ def verify_archive(
     digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
     package_name = f"koral-{version}-{target}"
     binary_name, _, _ = TARGETS[target]
+    tool_binary_name = "koral.exe" if target.startswith("windows-") else "koral"
+    fmt_binary_name = "koralfmt.exe" if target.startswith("windows-") else "koralfmt"
     expected_members = {
         f"{package_name}/{relative}" for relative in tracked_std
     }
@@ -127,6 +129,8 @@ def verify_archive(
             f"{package_name}/VERSION",
             f"{package_name}/INSTALL.md",
             f"{package_name}/bin/{binary_name}",
+            f"{package_name}/bin/{tool_binary_name}",
+            f"{package_name}/bin/{fmt_binary_name}",
         }
     )
 
@@ -158,7 +162,11 @@ def verify_archive(
             file_type = stat.S_IFMT(mode)
             if file_type and not stat.S_ISREG(mode):
                 fail(f"archive member is not a regular file: {info.filename}")
-            executable = info.filename == f"{package_name}/bin/{binary_name}"
+            executable = info.filename in {
+                f"{package_name}/bin/{binary_name}",
+                f"{package_name}/bin/{tool_binary_name}",
+                f"{package_name}/bin/{fmt_binary_name}",
+            }
             if executable and mode & 0o111 == 0:
                 fail(f"compiler is not executable in archive: {info.filename}")
             if not executable and mode & 0o111:
@@ -177,6 +185,10 @@ def verify_archive(
             fail(f"packaged LICENSE differs from the source commit: {target}")
         binary = archive.read(f"{package_name}/bin/{binary_name}")
         validate_binary(binary, target)
+        tool_binary = archive.read(f"{package_name}/bin/{tool_binary_name}")
+        validate_binary(tool_binary, target)
+        fmt_binary = archive.read(f"{package_name}/bin/{fmt_binary_name}")
+        validate_binary(fmt_binary, target)
         if archive.read(f"{package_name}/VERSION").decode("utf-8").strip() != version:
             fail(f"archive VERSION is not {version}: {target}")
         install = archive.read(f"{package_name}/INSTALL.md").decode("utf-8")

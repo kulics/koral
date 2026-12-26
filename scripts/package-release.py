@@ -184,14 +184,16 @@ def make_archive(package: Path, output: Path, epoch: int, os_name: str) -> None:
 
 def smoke_test(installed: Path, os_name: str, binary_name: str, clang: str, work: Path) -> None:
     binary = installed / "bin" / binary_name
-    if os_name != "windows":
-        binary.chmod(0o755)
+    tool_binary_name = "koral.exe" if os_name == "windows" else "koral"
+    fmt_binary_name = "koralfmt.exe" if os_name == "windows" else "koralfmt"
+    tool_binary = installed / "bin" / tool_binary_name
+    fmt_binary = installed / "bin" / fmt_binary_name
+    for packaged_tool in (binary, tool_binary, fmt_binary):
+        if os_name != "windows":
+            packaged_tool.chmod(0o755)
     env = os.environ.copy()
     env["KORAL_CLANG"] = clang
-    stale_home = work / "stale-home"
-    (stale_home / "std").mkdir(parents=True)
-    (stale_home / "std" / "koral.toml").write_text("{}\n", encoding="utf-8")
-    env["KORAL_HOME"] = str(stale_home)
+    env["KORAL_HOME"] = str(installed)
 
     hello = work / "hello.koral"
     hello.write_text(
@@ -300,6 +302,65 @@ def smoke_test(installed: Path, os_name: str, binary_name: str, clang: str, work
     if "1/1 tests passed" not in test_output:
         raise SystemExit("error: extracted release manifest test did not pass")
 
+    tool_output = run([str(tool_binary), "version"], cwd=work, env=env)
+    if read_versions() not in tool_output:
+        raise SystemExit("error: extracted Koral project tool reports the wrong version")
+
+    fmt_output = run(
+        [str(fmt_binary), "--check", str(hello)],
+        cwd=work,
+        env=env,
+    )
+    if fmt_output:
+        raise SystemExit("error: extracted koralfmt unexpectedly returned formatted-output text")
+
+    project_format = work / "format-smoke"
+    project_format.mkdir()
+    format_source = project_format / "main.koral"
+    format_source.write_text("let main(): Int={return 42;};\n", encoding="utf-8")
+    run(
+        [str(tool_binary), "format", str(format_source)],
+        cwd=project_format,
+        env=env,
+    )
+    formatted_source = format_source.read_text(encoding="utf-8")
+    if formatted_source == "let main(): Int={return 42;};\n":
+        raise SystemExit("error: extracted Koral project tool did not invoke bundled koralfmt")
+
+
+def build_native_tool(
+    compiler: Path,
+    manifest: Path,
+    target_module: str,
+    output_dir: Path,
+    os_name: str,
+) -> Path:
+    env = os.environ.copy()
+    env["KORAL_HOME"] = str(ROOT)
+    run(
+        [
+            str(compiler),
+            "build",
+            "--package-config",
+            str(manifest),
+            "--target-module",
+            target_module,
+            "--release",
+            "-o",
+            str(output_dir),
+        ],
+        cwd=ROOT,
+        env=env,
+    )
+    expected = output_dir / (
+        f"{target_module}.exe" if os_name == "windows" else target_module
+    )
+    if expected.is_file():
+        return expected
+    raise SystemExit(
+        f"error: failed to build native tool {target_module}; expected {expected}"
+    )
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Package a native Koral release")
@@ -380,6 +441,26 @@ def main() -> None:
         package = work / package_name
         (package / "bin").mkdir(parents=True)
         prepare_binary(compiler, package / "bin" / binary_name, os_name)
+        tool_output_dir = work / "koral-tool-output"
+        fmt_output_dir = work / "koralfmt-output"
+        built_tool = build_native_tool(
+            compiler,
+            ROOT / "toolchain/koral/koral.toml",
+            "koral",
+            tool_output_dir,
+            os_name,
+        )
+        built_fmt = build_native_tool(
+            compiler,
+            ROOT / "toolchain/koralfmt/koral.toml",
+            "koralfmt",
+            fmt_output_dir,
+            os_name,
+        )
+        tool_binary_name = "koral.exe" if os_name == "windows" else "koral"
+        fmt_binary_name = "koralfmt.exe" if os_name == "windows" else "koralfmt"
+        prepare_binary(built_tool, package / "bin" / tool_binary_name, os_name)
+        prepare_binary(built_fmt, package / "bin" / fmt_binary_name, os_name)
 
         for source in tracked_files(ROOT):
             relative = source.relative_to(ROOT)
@@ -412,6 +493,8 @@ def main() -> None:
             "The compiler resolves `std/` and the C runtime from this package. Ordinary "
             "installed use should not point those resources at a source checkout. Use "
             "`--std-config` only when an alternate standard library is intentional.\n\n"
+            "The package also contains `bin/koral` for project operations and "
+            "`bin/koralfmt` for source formatting.\n\n"
             "A system C compiler is required."
             f"{platform_dependencies} Verify the Release archive against the published "
             "checksum before installing it.\n",
