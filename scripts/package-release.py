@@ -165,6 +165,14 @@ def make_archive(package: Path, output: Path, epoch: int, os_name: str) -> None:
         (path for path in package.rglob("*") if path.is_file()),
         key=lambda path: path.relative_to(package.parent).as_posix(),
     )
+    executable_names = {
+        "koralc",
+        "koralc.exe",
+        "koral",
+        "koral.exe",
+        "koralfmt",
+        "koralfmt.exe",
+    }
     with zipfile.ZipFile(
         output,
         "w",
@@ -177,7 +185,7 @@ def make_archive(package: Path, output: Path, epoch: int, os_name: str) -> None:
             info = zipfile.ZipInfo(relative, fixed_zip_date(epoch))
             info.compress_type = zipfile.ZIP_DEFLATED
             info.create_system = 0 if os_name == "windows" else 3
-            permissions = 0o755 if path.name in {"koralc", "koralc.exe"} else 0o644
+            permissions = 0o755 if path.name in executable_names else 0o644
             info.external_attr = (stat.S_IFREG | permissions) << 16
             archive.writestr(info, path.read_bytes(), compress_type=zipfile.ZIP_DEFLATED, compresslevel=9)
 
