@@ -4,19 +4,17 @@ This is the compiler written in Koral. **It is the implementation under developm
 functional change to the language lands here first.
 
 The compiler already builds itself to a stable fixed point, but no compiler can build itself from
-nothing. The current clean-start root is the frozen Swift compiler in `../compiler-reference/`; it
-builds `bin/compiler/koralc` from these sources. The target is to replace that bridge with a pinned,
-checksummed release of Koral itself, then retire the Swift implementation. An arbitrary local
-`bin/compiler/koralc` is not a valid stage0.
+nothing. The clean-start root is the pinned native Koral release in `../bootstrap/stage0.toml`.
+An arbitrary local `bin/compiler/koralc` is not a valid stage0.
 
 ## Build it
 
 ```bash
-# the seed (once, or after it changes)
-cd ../compiler-reference && swift build -c release && cd ..
+# Resolve the checksummed native stage0.
+STAGE0="$(python3 ../scripts/resolve-stage0.py --print koralc)"
 
-# this implementation, built BY the seed
-../compiler-reference/.build/release/koralc build \
+# Build this implementation with stage0.
+"$STAGE0" build \
   --package-config koral.toml --target-module koralc --release -o ../bin/compiler
 ```
 
@@ -26,7 +24,7 @@ monomorphization, MIR, codegen and C-compilation timings from either compiler im
 
 Builds cache runtime and generated-module C object files by content, compiler ABI, clang identity,
 SDK, host and optimization flags. Generated units include their module and common headers in the
-key, and cache misses compile in parallel. The seed and self-hosting compilers share the default
+key, and cache misses compile in parallel. The stage0 and self-hosting compilers share the default
 per-user cache; set `KORAL_CACHE_DIR` to relocate it or `KORAL_DISABLE_CACHE=1` for a cache-free
 diagnostic build.
 
@@ -41,21 +39,21 @@ See [`../docs/implementation/bootstrap-productization.md`](../docs/implementatio
 for the stage0 manifest, release, compatibility and deletion gates. Until the bridge release is
 published, the commands below remain the supported path.
 
-**Trust boundary:** the test harness is also built by the seed, never by this implementation. If
+**Trust boundary:** the test harness is also built by stage0, never by this implementation. If
 the compiler under test built the thing meant to test it, a codegen defect here would corrupt the
 oracle. A self-built next-stage binary is likewise never the default test harness — that path is
 reserved for explicit self-hosting validation.
 
-> The runner's `--compiler bootstrap` kind and `--bootstrap-koralc` flag mean **this**
-> implementation (the self-hosting one, `bin/compiler/koralc`). The flag names predate the
-> directory names and are stable API — see *Compiler roles* in the developer guide.
+> The runner's `--compiler current` kind and `--current-koralc` flag mean **this**
+> implementation (the self-hosting one, `bin/compiler/koralc`). Legacy
+> `--compiler bootstrap` / `--bootstrap-koralc` aliases remain accepted.
 
 ## Gate it
 
 The primary suite gate is this implementation:
 
 ```bash
-../bin/compiler-test-runner/compiler_runner --compiler bootstrap --bootstrap-koralc ../bin/compiler/koralc -j=8
+../bin/compiler-test-runner/compiler_runner --compiler current --current-koralc ../bin/compiler/koralc -j=8
 ```
 
 Self-hosting validation (stage2/3 fixed point, dangling-call scan) and the cross-compiler

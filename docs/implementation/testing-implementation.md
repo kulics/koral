@@ -16,7 +16,7 @@ cleanup、subtest 与 temporary directory。
 
 ## 1. 双编译器测试语法
 
-Swift compiler 和 self-hosted compiler 都实现：
+pinned native stage0 和 self-hosted compiler 都实现：
 
 - `#test()`、`#test(timeout = 5s)`；
 - `#test(expect_panic = "message")`、`#test(expect_exit = 7)`；
@@ -122,7 +122,7 @@ signal、timeout 后由 parent 整目录回收。
 
 测试进程的工作目录自动设置为目标模块入口文件所在目录；bare file 使用测试文件目录。
 
-Swift compiler 与 self-hosted compiler 都在 reachability 中保留 test roots。测试函数
+pinned native stage0 与 self-hosted compiler 都在 reachability 中保留 test roots。测试函数
 不依赖名字前缀、C symbol spelling 或用户 `main`。
 
 ## 7. CLI

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build stage1/stage2 from the bridge seed and run the release-sized correctness
+# Build stage1/stage2 from the pinned native stage0 and run the release-sized correctness
 # gates. Heavy differential, sanitizer and 10k-network matrices intentionally
 # remain in scripts/verify.sh.
 set -euo pipefail
@@ -70,7 +70,7 @@ resolve_executable() {
 }
 
 resolve_clang() {
-  local candidate swift_path swift_real
+  local candidate
   if [ -n "${KORAL_CLANG:-}" ]; then
     candidate="$(resolve_executable "$KORAL_CLANG" || true)"
     if [ -z "$candidate" ]; then
@@ -87,18 +87,6 @@ resolve_clang() {
     return 0
   fi
 
-  for swift_tool in swift swiftc; do
-    swift_path="$(command -v "$swift_tool" 2>/dev/null || true)"
-    if [ -n "$swift_path" ]; then
-      swift_real="$(readlink -f "$swift_path" 2>/dev/null || printf '%s\n' "$swift_path")"
-      candidate="$(dirname "$swift_real")/clang$EXE"
-      if [ -f "$candidate" ] && [ -x "$candidate" ]; then
-        printf '%s\n' "$candidate"
-        return 0
-      fi
-    fi
-  done
-
   echo "error: Could not find clang. Set KORAL_CLANG or install clang." >&2
   return 1
 }
@@ -112,16 +100,16 @@ else
   ROOT_KORAL_HOME="$ROOT"
 fi
 
-SEED=""
-SEED_HOME=""
-SEED_KORAL_HOME=""
+STAGE0=""
+STAGE0_HOME=""
+STAGE0_KORAL_HOME=""
 if [ -n "${KORAL_STAGE0:-}" ]; then
-  SEED="$(resolve_executable "$KORAL_STAGE0" || true)"
-  if [ -z "$SEED" ]; then
+  STAGE0="$(resolve_executable "$KORAL_STAGE0" || true)"
+  if [ -z "$STAGE0" ]; then
     echo "error: KORAL_STAGE0 does not name an executable: $KORAL_STAGE0" >&2
     exit 1
   fi
-  SEED_HOME="$(cd "$(dirname "$SEED")/.." && pwd -P)"
+  STAGE0_HOME="$(cd "$(dirname "$STAGE0")/.." && pwd -P)"
   for required in \
     "bin/koralc$EXE" \
     VERSION \
@@ -133,40 +121,35 @@ if [ -n "${KORAL_STAGE0:-}" ]; then
     std/runtime/koral_runtime_net.c \
     std/runtime/koral_runtime_unicode.c
   do
-    if [ ! -f "$SEED_HOME/$required" ]; then
+    if [ ! -f "$STAGE0_HOME/$required" ]; then
       echo "error: KORAL_STAGE0 must reference a complete extracted release; missing $required" >&2
       exit 1
     fi
   done
   if [ "$WINDOWS" = "1" ] && command -v cygpath >/dev/null 2>&1; then
-    SEED_KORAL_HOME="$(cygpath -w "$SEED_HOME")"
+    STAGE0_KORAL_HOME="$(cygpath -w "$STAGE0_HOME")"
   else
-    SEED_KORAL_HOME="$SEED_HOME"
+    STAGE0_KORAL_HOME="$STAGE0_HOME"
   fi
 else
-  swift build -c release --package-path compiler-reference
-  for candidate in \
-    "compiler-reference/.build/release/koralc$EXE" \
-    compiler-reference/.build/*/release/koralc"$EXE"
-  do
-    if [ -f "$candidate" ] && [ -x "$candidate" ]; then
-      SEED="$candidate"
-      break
-    fi
-  done
-  if [ -z "$SEED" ]; then
-    echo "error: Swift seed binary not found" >&2
-    exit 1
+  STAGE0_HOME="$(python3 scripts/resolve-stage0.py \
+    --manifest bootstrap/stage0.toml \
+    --cache-dir "$ROOT/.stage0-cache/stage0" \
+    --target "$TARGET" \
+    --print package)"
+  STAGE0="$STAGE0_HOME/bin/koralc$EXE"
+  if [ "$WINDOWS" = "1" ] && command -v cygpath >/dev/null 2>&1; then
+    STAGE0_KORAL_HOME="$(cygpath -w "$STAGE0_HOME")"
+  else
+    STAGE0_KORAL_HOME="$STAGE0_HOME"
   fi
-  SEED_HOME="$ROOT"
-  SEED_KORAL_HOME="$ROOT_KORAL_HOME"
 fi
 
 VERSION="$(tr -d '[:space:]' < VERSION)"
 EXPECTED_VERSION="koralc $VERSION ($TARGET)"
 if [ -n "${KORAL_STAGE0:-}" ]; then
-  STAGE0_VERSION="$(tr -d '[:space:]' < "$SEED_HOME/VERSION")"
-  STAGE0_IDENTITY="$(KORAL_HOME="$SEED_KORAL_HOME" "$SEED" --version)"
+  STAGE0_VERSION="$(tr -d '[:space:]' < "$STAGE0_HOME/VERSION")"
+  STAGE0_IDENTITY="$(KORAL_HOME="$STAGE0_KORAL_HOME" "$STAGE0" --version)"
   if [ "$STAGE0_IDENTITY" != "koralc $STAGE0_VERSION ($TARGET)" ]; then
     echo "error: stage0 identity mismatch: $STAGE0_IDENTITY" >&2
     exit 1
@@ -232,11 +215,11 @@ WORK="$ROOT/.verify-work"
 rm -rf "$WORK"
 mkdir -p "$WORK/s2" "$WORK/s3" "$WORK/rc"
 
-KORAL_HOME="$SEED_KORAL_HOME" "$SEED" build \
+KORAL_HOME="$STAGE0_KORAL_HOME" "$STAGE0" build \
   --package-config tests/compiler-runner/koral.toml \
   --target-module compiler_runner \
   -o bin/compiler-test-runner
-KORAL_HOME="$SEED_KORAL_HOME" "$SEED" build \
+KORAL_HOME="$STAGE0_KORAL_HOME" "$STAGE0" build \
   --package-config compiler/koral.toml \
   --target-module koralc \
   --release \
@@ -245,8 +228,8 @@ KORAL_HOME="$SEED_KORAL_HOME" "$SEED" build \
 export KORAL_HOME="$ROOT_KORAL_HOME"
 
 "$ROOT/bin/compiler-test-runner/compiler_runner$EXE" \
-  --compiler bootstrap \
-  --bootstrap-koralc "$ROOT/bin/compiler/koralc$EXE" \
+  --compiler current \
+  --current-koralc "$ROOT/bin/compiler/koralc$EXE" \
   --timeout 120 -j "$TEST_JOBS" \
   --report-file "$WORK/release-main.log"
 echo "[release-gate] runner suite OK"

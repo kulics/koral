@@ -141,7 +141,7 @@ L1–L5 语义与死锁责任表不变。L1 自旋退避的 `yield_thread()` = �
   不是 TaskLocal，不改变公开 Task closure API。详见
   [`task-lifecycle-design.md`](task-lifecycle-design.md)。
 - **退役**（2026-12-03）：`pin_current_thread` / `unpin_current_thread`（迁移没了，坑没了）、`Task.set_os_thread()`（= `Task.parallel` 的旧名）、`run_blocking`（补偿对象「共享池」不存在了）、`KORAL_WORKERS`（池配置转库层）。
-- **编译器触点**：创建 intrinsic 双镜像（parallel / concurrent），koralc + compiler-reference 两侧同批改——仍是本设计唯一的编译器触点。
+- **编译器触点**：创建 intrinsic 双镜像（parallel / concurrent），koralc + native stage0 两侧同批改——仍是本设计唯一的编译器触点。
 - **Cancellation state 是运行时专用字段，不是 TaskLocal**。它只承载取消原因与
   parent link；组内 C TLS 仍不存请求上下文。
 

@@ -525,10 +525,6 @@ def main() -> None:
     checksum_path.write_bytes(f"{digest}  {archive_name}\n".encode("utf-8"))
 
     clang_version = run([clang, "--version"]).splitlines()[0]
-    swift_version = ""
-    swift = shutil.which("swift")
-    if swift:
-        swift_version = " | ".join(run([swift, "--version"]).splitlines())
     provenance = [
         f"version={version}",
         f"source_commit={commit}",
@@ -538,7 +534,6 @@ def main() -> None:
         f"archive={archive_name}",
         f"sha256={digest}",
         f"clang={clang_version}",
-        f"swift={swift_version or 'unavailable'}",
         f"host_os={platform.system()}",
         f"host_release={platform.release()}",
         f"host_arch={platform.machine()}",

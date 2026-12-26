@@ -253,7 +253,7 @@ golden/snapshot、property、seed/replay、benchmark 不进入本轮设计或公
 - 样例中不再保留同形 `TestResult` / `pass` / `fail` / `assert_*` / `run_case` 实现。
 - 同一测试入口在正常、断言失败、fixture/setup error 三条路径上行为可解释；panic
   仍遵守进程终止契约，不被测试框架恢复。
-- Swift compiler 与 self-hosted compiler 对测试声明、断言、输出和退出码一致。
+- pinned native stage0 与 self-hosted compiler 对测试声明、断言、输出和退出码一致。
 - `koralc test` 与 `koral test` 的行为一致并接入 `scripts/verify.sh`。
 
 #### P0.4 建立 `std/cli`（已实施）

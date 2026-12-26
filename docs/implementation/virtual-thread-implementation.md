@@ -28,7 +28,7 @@
 
 ### 改造
 
-1. **创建 intrinsic 双镜像**：parallel（新 OS 线程 + 首个执行体）/ concurrent（本线程组入队）；koralc + compiler-reference 两侧同批改（本设计唯一的编译器触点）。
+1. **创建 intrinsic 双镜像**：parallel（新 OS 线程 + 首个执行体）/ concurrent（本线程组入队）；koralc + native stage0 两侧同批改（本设计唯一的编译器触点）。
 2. **调度器每线程组化**：全局队列 → 每线程组 runqueue；unpark 落本组 + 踢醒该线程；线程回收 = 组空（执行体归零）；换出协议/无隙等待不变。
 3. **API 面**：`Task.parallel` / `Task.concurrent`（函数类型门：sendable 闭包 / 普通闭包）。2026-12-09 API-2 将 `Task` / `Thread` 泛型化为 `T`，completion 在 Koral 侧共享缓存，wait/try_wait 重放；运行时 C spawn ABI 仍为 `() -> Void` wrapper。
 4. **契约文档**：TLS 稳定但兄弟共享（每线程命名空间）；阻塞分档（parallel 随便阻塞 / concurrent 拖整组 / 可挂起照常让线程）；亲和值体内创建（v1）。
@@ -129,7 +129,7 @@
 
 - **统一句柄** `KoralThreadHandle`（kind 0=OS 线程 / 1=池化 vthread，refs=2）：`Thread.wait` 走 park 化等待链；OS 资源 spawn 侧即时回收。
 - **身份统一**：id/名字随 vthread 上下文；`ensure_bound` 惰性绑定 OS/外部线程——进运行时的一切都是虚拟线程；全局初始化链挂 ctx（`ginit_*` 三件）。
-- **spawn 分流**：`Task` 加 `set_os_thread` 开关（2026-12-03 退役，并入 `Task.parallel`）——`spawn_thread` 与 `spawn_vthread` 两个 intrinsic（后者 2026-12-03 退役，改 concurrent 形态）；koralc + compiler-reference 两侧镜像，穷尽检查当站点清单，套件裁判。
+- **spawn 分流**：`Task` 加 `set_os_thread` 开关（2026-12-03 退役，并入 `Task.parallel`）——`spawn_thread` 与 `spawn_vthread` 两个 intrinsic（后者 2026-12-03 退役，改 concurrent 形态）；koralc + native stage0 两侧镜像，穷尽检查当站点清单，套件裁判。
 - **钉**：p1b 冒烟（池化 + 独立线程 + 身份 + park join）Windows 10/10、WSL 10/10。
 
 ## P2a/P2c（2026-12-02 起，2026-12-06 组内 poller 收口）：万级连接验收过闸

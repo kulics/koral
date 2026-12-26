@@ -274,7 +274,7 @@ def verify_release(
                     f"{provenance_path.name} field {key} is "
                     f"{provenance.get(key)!r}, expected {expected!r}"
                 )
-        for key in ("clang", "swift", "host_os", "host_release", "host_arch", "source_epoch"):
+        for key in ("clang", "host_os", "host_release", "host_arch", "source_epoch"):
             if not provenance.get(key):
                 fail(f"{provenance_path.name} is missing {key}")
         print(

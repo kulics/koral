@@ -85,28 +85,27 @@ let main(): Void = {
 
 ## Getting started
 
-Prerequisites: a Swift toolchain (to build the bootstrap compiler), `clang`, and Git.
+Prerequisites: Python 3.9+, `clang`, and Git.
 On Linux, programs importing `std/url` need the `libidn2` runtime soname
 (`libidn2.so.0`) at link/runtime time; the C shim no longer requires `idn2.h`
 or the distribution's development package. Programs importing `std/tls` need
 OpenSSL's development headers plus linker/runtime libraries (`libssl` and
 `libcrypto`, typically the distribution's `libssl-dev` package).
 
-> This is the current bridge bootstrap. `compiler/` already reaches a self-hosting fixed point;
-> the remaining step is to publish and pin a Koral stage0 release, then remove the Swift
-> implementation from the normal build path. Do not treat the ignored `bin/compiler/koralc` as a
-> reproducible seed. The staged plan and retirement gates are in
-> [bootstrap productization](docs/implementation/bootstrap-productization.md).
+> The clean-start bootstrap uses a pinned native Koral release in
+> [`bootstrap/stage0.toml`](bootstrap/stage0.toml). The resolver downloads and verifies
+> that package before any compiler build. Do not treat the ignored `bin/compiler/koralc`
+> as a reproducible stage0.
 
 ```bash
 git clone https://github.com/kulics/koral.git
 cd koral
 
-# 1) Build the frozen Swift reference compiler.
-swift build -c release --package-path compiler-reference
+# 1) Resolve the pinned native stage0.
+STAGE0="$(python3 scripts/resolve-stage0.py --print koralc)"
 
-# 2) Build the self-hosting compiler with it (this is what you develop against).
-compiler-reference/.build/release/koralc build \
+# 2) Build the self-hosting compiler with it.
+"$STAGE0" build \
   --package-config compiler/koral.toml --target-module koralc -o bin/compiler
 
 # 3) Compile and run a single file.
@@ -119,10 +118,7 @@ bin/compiler/koralc run hello.koral
 ## Repository layout
 
 - **`compiler/`** — the self-hosting compiler, written in Koral. **This is what you develop.**
-- **`compiler-reference/`** — the frozen legacy Swift compiler: current build seed, reference
-  oracle, and recovery path. It is not the permanent target. See
-  [Compiler roles](docs/implementation/developer-guide.md#compiler-roles) and the
-  [bootstrap retirement plan](docs/implementation/bootstrap-productization.md).
+- **`bootstrap/`** — pinned native stage0 manifest and bootstrap policy.
 - `std/` · `tests/` · `toolchain/` · `samples/` — standard library, shared test runner, tools, sample programs
 - `docs/` — documentation by audience; start at the [documentation map](docs/README.md)
 

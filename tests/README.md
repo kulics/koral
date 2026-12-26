@@ -10,31 +10,16 @@
 
 ## Prepare compiler binaries
 
-`compiler/` is the primary implementation; `compiler-reference/` is the **frozen** Swift compiler
-(reference oracle + build seed + backup). The suite is gated on `compiler/` first. Note the runner's
-CLI predates these directory names: `--compiler bootstrap` means the self-hosting compiler built
-from `compiler/`, and `--compiler swift` means the frozen seed.
-
-This is the bridge configuration, not the final one. The retirement plan is to build the runner and
-stage1 with a pinned Koral stage0, then move the implementation-specific `swift` /
-`bootstrap` runner labels to `stage0` / `current` compatibility names. The trust boundary remains:
+`compiler/` is the primary implementation. The suite is gated on `compiler/` first and uses a
+pinned native Koral stage0 to build the harness and stage1. The trust boundary remains:
 the runner is built by stage0, never by the compiler being tested.
 
-Build the frozen seed (release — debug is ~6x slower at generating C, see
-`docs/implementation/developer-guide.md`):
+Resolve the stage0 and build the compiler and shared runner:
 
 ```bash
-cd compiler-reference
-swift build -c release
-cd ..
-```
-
-Build the compiler and the shared test runner **with the seed**. This is a trust boundary: if the
-implementation under test built the harness, a codegen defect in it would corrupt the oracle.
-
-```bash
-compiler-reference/.build/release/koralc build --package-config compiler/koral.toml --target-module koralc -o bin/compiler
-compiler-reference/.build/release/koralc build --package-config tests/compiler-runner/koral.toml --target-module compiler_runner -o bin/compiler-test-runner
+STAGE0="$(python3 scripts/resolve-stage0.py --print koralc)"
+"$STAGE0" build --package-config compiler/koral.toml --target-module koralc -o bin/compiler
+"$STAGE0" build --package-config tests/compiler-runner/koral.toml --target-module compiler_runner -o bin/compiler-test-runner
 ```
 
 ## Parallel execution
@@ -42,17 +27,17 @@ compiler-reference/.build/release/koralc build --package-config tests/compiler-r
 The shared runner supports parallel execution with `-j <N>` or `-j=<N>`; the worker count is what
 `-j` asks for, clamped to the number of cases.
 
-Run against the primary implementation (the gate — this is the default, so `--compiler bootstrap`
+Run against the primary implementation (the gate — this is the default, so `--compiler current`
 may be omitted):
 
 ```bash
-./bin/compiler-test-runner/compiler_runner --compiler bootstrap --bootstrap-koralc bin/compiler/koralc -j=8
+./bin/compiler-test-runner/compiler_runner --compiler current --current-koralc bin/compiler/koralc -j=8
 ```
 
-Seed self-check — the frozen reference compiler:
+Stage0 self-check:
 
 ```bash
-./bin/compiler-test-runner/compiler_runner --compiler swift --swift-koralc compiler-reference/.build/release/koralc -j=8
+./bin/compiler-test-runner/compiler_runner --compiler stage0 --stage0-koralc "$STAGE0" -j=8
 ```
 
 Run against a custom compiler binary:
@@ -64,30 +49,27 @@ Run against a custom compiler binary:
 Useful flags:
 
 - `--cases <dir>`: override the case root, default `tests/compiler-cases`
-- `--compiler <kind>`: `bootstrap` (default) | `swift` | `custom` | `differential`
+- `--compiler <kind>`: `current` (default) | `stage0` | `custom` | `compat-diff`
 - `--filter <substring>`: run only matching cases
 - `--timeout <sec>`: per-case timeout, default `120`
 - `--memory-limit <MB>`: post-exit peak RSS threshold, default `1024`; cases whose recorded peak RSS exceeds the limit are marked `memory_exceeded`
 - `--report-file <path>`: override the stable summary log path
-- `--compare-diagnostics`: with `--compiler differential`, also require the two compilers to say exactly the same thing — already the default, kept so existing invocations keep working
+- `--compare-diagnostics`: with `--compiler compat-diff`, also require the two compilers to say exactly the same thing — already the default, kept so existing invocations keep working
 
 `--filter` uses plain substring matching only. It does not accept regular expressions, so focused semantic reruns should pass exact case-name substrings one-by-one.
 
-## Cross-compiler oracle (`--compiler differential`)
+## Compatibility oracle (`--compiler compat-diff`)
 
 Each of the modes above checks one compiler against the `// EXPECT` comments in
 the case file — a hand-written oracle. This mode checks **the two compilers
-against each other**. The Swift seed is currently the standing reference oracle
-and keeps the cross-check independent of the self-host fixed point. It remains
-mandatory during the bridge, but is scheduled for retirement once the pinned Koral
-stage0, stronger hand-written compatibility checks, runtime probes, and release
-rebuild gates take over.
+against each other**. The pinned Koral stage0 keeps the cross-check independent of
+the self-host fixed point.
 
 ```bash
 ./bin/compiler-test-runner/compiler_runner \
-  --compiler differential \
-  --swift-koralc compiler-reference/.build/release/koralc \
-  --bootstrap-koralc bin/compiler/koralc \
+  --compiler compat-diff \
+  --stage0-koralc "$STAGE0" \
+  --current-koralc bin/compiler/koralc \
   --timeout 60 -j 8
 ```
 
@@ -119,10 +101,10 @@ to.
 
 ### Diagnostic discipline: one error site per declaration
 
-The two compilers differ in error recovery BY DESIGN: the seed abandons a
+The two compilers differ in error recovery BY DESIGN: stage0 abandons a
 declaration at its first error, koralc keeps checking. A program with two
 independent mistakes in one declaration therefore produces different diagnostic
-STREAMS (the seed reports the first, koralc reports both) even though every
+STREAMS (stage0 reports the first, koralc reports both) even though every
 individual line agrees. The oracle compares lines in order, so cases must keep
 **one error site per declaration** — extra mistakes go in separate declarations
 or separate cases. This split is documented in the project's
@@ -238,12 +220,12 @@ cases=(
 )
 
 for case_name in "${cases[@]}"; do
-	./bin/compiler-test-runner/compiler_runner --compiler bootstrap --bootstrap-koralc bin/compiler/koralc --filter "$case_name"
+	./bin/compiler-test-runner/compiler_runner --compiler current --current-koralc bin/compiler/koralc --filter "$case_name"
 done
 ```
 
-Swap the compiler arguments to rerun the same bucket as a seed self-check:
+Swap the compiler arguments to rerun the same bucket as a stage0 self-check:
 
 ```bash
-./bin/compiler-test-runner/compiler_runner --compiler swift --swift-koralc compiler-reference/.build/release/koralc --filter "$case_name"
+./bin/compiler-test-runner/compiler_runner --compiler stage0 --stage0-koralc "$STAGE0" --filter "$case_name"
 ```

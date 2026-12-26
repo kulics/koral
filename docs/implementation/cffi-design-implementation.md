@@ -15,7 +15,7 @@
 | 面 | 改动 |
 |---|---|
 | `compiler/koralc` | AST（`ForeignFunctionDecl`/`ForeignLetDecl` 增 `body`/`initializer`/`cname`）、parser（C 名槽位、体/初值解析、常量初值校验）、sema（导出查体、初值查型、`set_cname`、`is_ffi_compatible_type` 明确拒绝 `Rune`）、mono（体经 concrete registry、宏常量降级普通全局量、codegen 名表收 cname）、MIR（`ForeignFunction.is_definition`、`ForeignGlobalVariable.initializer`、体/初始化 work item）、codegen（导出不发 extern、静态初始化器文本、foreign 全局量用统一名表） |
-| `compiler-reference`（Swift seed） | 同上镜像：AST/ParserDeclarations/NameCollector/TypeCheckerPasses（含 `coerceLiteral`）、MonomorphizerTypeResolution、TypedAST/MIRLowerer/MIR、CodeGen（extern 门、`foreignStaticInitializerText`）、`isFfiCompatibleType` 明确拒绝 `Rune` |
+| `native stage0`（native stage0） | 同上镜像：AST/ParserDeclarations/NameCollector/TypeCheckerPasses（含 `coerceLiteral`）、MonomorphizerTypeResolution、TypedAST/MIRLowerer/MIR、CodeGen（extern 门、`foreignStaticInitializerText`）、`isFfiCompatibleType` 明确拒绝 `Rune` |
 | `compiler/koralc/syntax`（koralfmt） | CST（`cname` 槽位、`ForeignFunction` 类型）、parser（C 名槽位、`foreign (…)->…` 类型——**顺手修掉存量缺口**：类型位的函数指针解析与 `is_type_start`）、printer/估长（C 名打印） |
 | `docs/guide/grammar.bnf` | `<let-decl>` foreign 形态 + `<c-name>` + `<foreign-constant-init>`；限定词注释同步 |
 | `docs/guide/document.md` / `document-zh.md` §6 | Foreign 函数（体定方向、C 名槽位、导出规则）+ Foreign 变量（2×2 形态、宏常量）镜像 |
@@ -90,7 +90,7 @@
 | 面 | 改动 |
 |---|---|
 | `compiler/koralc` | manifest（`PackageModuleConfig` / `ResolvedModuleSpec` 加 `c_sources` / `platform`；闭集键校验、包根约束、`.c` 限定、顶层 `c_sources`/`platform` 拒绝为 moved）、driver（`c_sources_of` 沿模块图聚合按路径去重、`run_clang` 拆「编译 C 单元 + 链接」、平台硬编码删除、runtime 链接库改读 std manifest、`koral_exports.h` 随 emit-c 落盘）、codegen（`generate_exports_header`）、可达性（导出体入根） |
-| `compiler-reference`（Swift seed） | 同上镜像（host os 原子走 `#if os(...)`） |
+| `native stage0`（native stage0） | 同上镜像（host os 原子走 `#if os(...)`） |
 | `std` | `__koral_host_os`（`koral_runtime.c/.h`，ABI 6→7）、typed `std/os.host_os()`、`koral.toml` 主模块 `target` 收编 bcrypt/ws2_32/psapi（windows）、m/pthread（linux） |
 | `docs/design/module-design.md` §5.1 | 字段表 + 字段细则 |
 | `tests/compiler-cases` | 新包用例 `cffi_c_sources_export_ok` |
@@ -146,7 +146,7 @@
 | 面 | 改动 |
 |---|---|
 | `compiler/koralc` | lexer（`#` 记号）、parser（新文件 `build_cond.koral`：条件树 + 迷你文法 + 分区检查 + 选枝；`parse_program` 重排为「条目表 → 检查 → 选枝」）、`Parser` 携带构建目标原子、`is_arch_condition_atom`（与 `is_os_condition_atom` 同家） |
-| `compiler-reference`（Swift seed） | 同上镜像（新文件 `ParserBuildCond.swift`；宿主原子走 `#if os/arch` 编译期判定；**顺手修掉** `Token.===` 显式对照表缺 `.hash` 行的坑） |
+| `native stage0`（native stage0） | 同上镜像（新文件 `ParserBuildCond.swift`；宿主原子走 `#if os/arch` 编译期判定；**顺手修掉** `Token.===` 显式对照表缺 `.hash` 行的坑） |
 | `compiler/koralc/syntax`（koralfmt） | Token `#`、`CstItem.IfBuild` + `CstBuildCond`、解析（分支块条目循环与文件级同一套注释/空行/using 规则）、打印（条件与分支块版式）、validate 递归 |
 | `std` | `__koral_host_arch`（runtime，ABI 7→8）、typed `std/os.host_arch()` |
 | `docs/guide/grammar.bnf` | `<build-cond-decl>` + 迷你文法 + 分区/using 规则注释 |
@@ -199,7 +199,7 @@ C 名不透明类型的声明权让渡 + 文档三处修正。设计 §A.3 / §B
 | 位置 | 内容 |
 |---|---|
 | `compiler/koralc` | parser（`parse_type_decl` C 名槽位 + 两侧派生名校验，报文同槽位族）、AST（`ForeignTypeDecl` 加 `cname`）、name collector（`set_declared_cname`——声明的 vs 派生的分开记）、mono（foreign 类型名表「cname 优先、逐字」）、codegen（导出头：带声明 C 名的不透明类型不发 typedef；foreign 全局量派生名兜底从 sanitize 改逐字） |
-| `compiler-reference` | 同上镜像：Parser（槽位 + 派生校验 + `invalidDerivedCName`）、NameCollector、DefIdMap（`declaredCnameIds`）、TypeCheckerPasses（symbol def-id 补挂 C 名——Swift 一条声明两个 DefId）、TypeHandler（opaque 命名认 cname）、CodeGen（导出头让渡 + typedef 命名认 cname） |
+| `native stage0` | 同上镜像：Parser（槽位 + 派生校验 + `invalidDerivedCName`）、NameCollector、DefIdMap（`declaredCnameIds`）、TypeCheckerPasses（symbol def-id 补挂 C 名——Swift 一条声明两个 DefId）、TypeHandler（opaque 命名认 cname）、CodeGen（导出头让渡 + typedef 命名认 cname） |
 | `docs/guide/document.md` / `document-zh.md` | C 名槽位规则加派生名校验；Foreign 类型加槽位；宏常量手抄风险提示；**修掉示例错**：`let foreign stdin: CFile;`（不透明按值收进全局量，与边界规则矛盾）→ `*CFile` |
 | `docs/design/cffi-design.md` | §A.3「C 标签由 mangling 生成」改写（真实 C 类型面前理由不成立）；§C 覆盖面扩到 `type foreign`；§E 导出头让渡说明 |
 
@@ -285,7 +285,7 @@ P1 原记录保留当时的实现史；其中“有值 + 非 mutable = C 宏常�
 
 ### 落点
 
-- `compiler/koralc` / `compiler-reference`：所有 `ForeignLetDecl` 都进入
+- `compiler/koralc` / `native stage0`：所有 `ForeignLetDecl` 都进入
   `ForeignGlobalVariable`；不再把非 mutable 初始化声明降级成普通 Koral 全局量。
   mono 的 foreign DefId / C 名表也不再按 `mutable` 分岔。
 - `unsafe`：初始化的 foreign 定义与 extern 引用同样可带契约标记；旧的

@@ -583,13 +583,9 @@ private let create_case_output_dir(config: RunnerConfig, info: CaseInfo): Result
 //   * when rejected, both say the same thing.
 //
 // The `// EXPECT` comments are a hand-written oracle, checked per compiler by
-// `run_single_case`. This checks the two compilers against EACH OTHER. The
-// frozen Swift compiler in compiler-reference/ is the current independent
-// reference oracle. It stays mandatory during the bridge because a self-host
-// fixed point only proves stability under a compiler's own output, not semantic
-// correctness. The seed-retirement plan moves those oracle duties to pinned
-// compatibility checks, hand-written expectations and runtime probes before the
-// Swift implementation is removed.
+// `run_single_case`. Compatibility-diff checks a pinned Koral stage0 and the
+// current implementation against one another. A self-host fixed point alone
+// proves stability under a compiler's own output, not semantic correctness.
 //
 // Diagnostic text is part of what they must agree on, so the wording half is on
 // by default here too -- see `compare_diagnostics` in cli.koral. It used to be
@@ -750,8 +746,11 @@ private let observe_case(
         },
     };
 
-    let mutable compile_text = normalize_output(
+    let stage0_root = config.stage0_koralc.dir_name().dir_name().normalize().to_string();
+    let mutable compile_text = normalize_compat_output(
         compile_output.stdout_text_lossy() + compile_output.stderr_text_lossy(),
+        stage0_root,
+        config.run_root.to_string(),
     );
     let mutable accepted = infer_exit_code(compile_output.status) == 0;
     let mutable ran_check_only = check_only;
@@ -797,8 +796,10 @@ private let observe_case(
                 return .Infra(label + " side: " + message);
             },
         };
-        compile_text = normalize_output(
+        compile_text = normalize_compat_output(
             fallback_output.stdout_text_lossy() + fallback_output.stderr_text_lossy(),
+            stage0_root,
+            config.run_root.to_string(),
         );
         accepted = infer_exit_code(fallback_output.status) == 0;
         ran_check_only = false;
@@ -851,7 +852,7 @@ private let observe_case(
     );
 };
 
-private let run_single_case_differential(
+private let run_single_case_compat_diff(
     config: RunnerConfig,
     info: CaseInfo,
     stop_requested: AtomicInt,
@@ -861,45 +862,45 @@ private let run_single_case_differential(
     // Separate output dirs so the two compilers cannot see each other's
     // artifacts -- a leftover binary on one side would be indistinguishable
     // from that side having produced one.
-    let swift_dir = create_case_output_dir(config, info) or let e in {
+    let stage0_dir = create_case_output_dir(config, info) or let e in {
         return failure_result(
             info,
             "failed",
             "infrastructure_error",
-            "failed to create output dir for swift: " + e.message(),
+            "failed to create output dir for stage0: " + e.message(),
             -1,
             start.elapsed().as_milliseconds(),
         );
     };
-    let boot_dir = create_case_output_dir(config, info) or let e in {
+    let current_dir = create_case_output_dir(config, info) or let e in {
         return failure_result(
             info,
             "failed",
             "infrastructure_error",
-            "failed to create output dir for bootstrap: " + e.message(),
+            "failed to create output dir for current: " + e.message(),
             -1,
             start.elapsed().as_milliseconds(),
         );
     };
 
-    let swift_obs = observe_case(
+    let stage0_obs = observe_case(
         config,
-        config.swift_koralc,
-        "swift",
+        config.stage0_koralc,
+        "stage0",
         info,
-        swift_dir,
+        stage0_dir,
         stop_requested,
     );
-    let boot_obs = observe_case(
+    let current_obs = observe_case(
         config,
-        config.bootstrap_koralc,
-        "bootstrap",
+        config.current_koralc,
+        "current",
         info,
-        boot_dir,
+        current_dir,
         stop_requested,
     );
 
-    when swift_obs in {
+    when stage0_obs in {
         .Infra(message) then {
             return failure_result(
                 info,
@@ -911,7 +912,7 @@ private let run_single_case_differential(
             );
         },
         .DidNotFinish(reason) then {
-            when boot_obs in {
+            when current_obs in {
                 .Infra(message) then {
                     return failure_result(
                         info,
@@ -930,27 +931,27 @@ private let run_single_case_differential(
                         info,
                         "timed_out",
                         "timeout",
-                        "swift side " + reason + "; bootstrap side also did not finish",
+                        "stage0 side " + reason + "; current side also did not finish",
                         -1,
                         start.elapsed().as_milliseconds(),
                     );
                 },
-                .Observed(boot_label, boot_accepted, boot_compile, _) then {
-                    let what = if boot_accepted then "accepted and ran the program"
-                    else "rejected: " + first_output_line(boot_compile);
+                .Observed(current_label, current_accepted, current_compile, _) then {
+                    let what = if current_accepted then "accepted and ran the program"
+                    else "rejected: " + first_output_line(current_compile);
                     return failure_result(
                         info,
                         "failed",
                         "diverge_incomplete",
-                        "swift side " + reason + ", but " + boot_label + " " + what,
+                        "stage0 side " + reason + ", but " + current_label + " " + what,
                         -1,
                         start.elapsed().as_milliseconds(),
                     );
                 },
             };
         },
-        .Observed(swift_label, swift_accepted, swift_compile, swift_run) then {
-            when boot_obs in {
+        .Observed(stage0_label, stage0_accepted, stage0_compile, stage0_run) then {
+            when current_obs in {
                 .Infra(message) then {
                     return failure_result(
                         info,
@@ -962,49 +963,49 @@ private let run_single_case_differential(
                     );
                 },
                 .DidNotFinish(reason) then {
-                    let what = if swift_accepted then "accepted and ran the program"
-                    else "rejected: " + first_output_line(swift_compile);
+                    let what = if stage0_accepted then "accepted and ran the program"
+                    else "rejected: " + first_output_line(stage0_compile);
                     return failure_result(
                         info,
                         "failed",
                         "diverge_incomplete",
-                        "bootstrap side " + reason + ", but " + swift_label + " " + what,
+                        "current side " + reason + ", but " + stage0_label + " " + what,
                         -1,
                         start.elapsed().as_milliseconds(),
                     );
                 },
-                .Observed(boot_label, boot_accepted, boot_compile, boot_run) then {
+                .Observed(current_label, current_accepted, current_compile, current_run) then {
                     // (1) Do they agree on what is even legal source? The
                     // sharpest possible disagreement, and the one that means the
                     // two compilers implement different languages.
-                    if swift_accepted != boot_accepted then {
-                        let swift_side = if swift_accepted then "accepted"
-                        else "rejected: " + first_output_line(swift_compile);
-                        let boot_side = if boot_accepted then "accepted"
-                        else "rejected: " + first_output_line(boot_compile);
+                    if stage0_accepted != current_accepted then {
+                        let stage0_side = if stage0_accepted then "accepted"
+                        else "rejected: " + first_output_line(stage0_compile);
+                        let current_side = if current_accepted then "accepted"
+                        else "rejected: " + first_output_line(current_compile);
                         return failure_result(
                             info,
                             "failed",
                             "diverge_accept_reject",
-                            "one compiler accepts this program and the other does not -- " + swift_label + " " + swift_side + "; " + boot_label + " " + boot_side,
+                            "one compiler accepts this program and the other does not -- " + stage0_label + " " + stage0_side + "; " + current_label + " " + current_side,
                             -1,
                             start.elapsed().as_milliseconds(),
                         );
                     };
 
                     // (2) Both rejected: they must say the same thing.
-                    if not swift_accepted then {
+                    if not stage0_accepted then {
                         if config.compare_diagnostics then {
-                            if not output_lines_equal(swift_compile, boot_compile) then {
+                            if not output_lines_equal(stage0_compile, current_compile) then {
                                 return failure_result(
                                     info,
                                     "failed",
                                     "diverge_diagnostic",
                                     "both reject the program but say different things -- " + first_output_difference(
-                                        swift_label,
-                                        swift_compile,
-                                        boot_label,
-                                        boot_compile,
+                                        stage0_label,
+                                        stage0_compile,
+                                        current_label,
+                                        current_compile,
                                     ),
                                     -1,
                                     start.elapsed().as_milliseconds(),
@@ -1019,43 +1020,43 @@ private let run_single_case_differential(
                     // comments only assert a subsequence of the output, so two
                     // compilers can both satisfy them and still disagree about
                     // everything in between.
-                    when swift_run in {
+                    when stage0_run in {
                         .None() then {
                             return failure_result(
                                 info,
                                 "failed",
                                 "infrastructure_error",
-                                swift_label + " accepted but produced no program to run",
+                                stage0_label + " accepted but produced no program to run",
                                 -1,
                                 start.elapsed().as_milliseconds(),
                             );
                         },
-                        .Some(swift_program) then {
-                            when boot_run in {
+                        .Some(stage0_program) then {
+                            when current_run in {
                                 .None() then {
                                     return failure_result(
                                         info,
                                         "failed",
                                         "infrastructure_error",
-                                        boot_label + " accepted but produced no program to run",
+                                        current_label + " accepted but produced no program to run",
                                         -1,
                                         start.elapsed().as_milliseconds(),
                                     );
                                 },
-                                .Some(boot_program) then {
-                                    if swift_program.exit_code != boot_program.exit_code then {
+                                .Some(current_program) then {
+                                    if stage0_program.exit_code != current_program.exit_code then {
                                         return failure_result(
                                             info,
                                             "failed",
                                             "diverge_runtime",
-                                            "programs exit differently -- " + swift_label + " " + swift_program.exit_code.to_string(
-                                            ) + ", " + boot_label + " " + boot_program.exit_code.to_string(
-                                            ) + " | " + swift_label + " printed: " + first_output_line(
-                                                swift_program.stdout,
-                                            ) + " | " + boot_label + " printed: " + first_output_line(
-                                                boot_program.stdout,
+                                            "programs exit differently -- " + stage0_label + " " + stage0_program.exit_code.to_string(
+                                            ) + ", " + current_label + " " + current_program.exit_code.to_string(
+                                            ) + " | " + stage0_label + " printed: " + first_output_line(
+                                                stage0_program.stdout,
+                                            ) + " | " + current_label + " printed: " + first_output_line(
+                                                current_program.stdout,
                                             ),
-                                            boot_program.exit_code,
+                                            current_program.exit_code,
                                             start.elapsed().as_milliseconds(),
                                         );
                                     };
@@ -1066,13 +1067,13 @@ private let run_single_case_differential(
                                         info,
                                     ) then {
                                         output_multisets_equal(
-                                            swift_program.stdout,
-                                            boot_program.stdout,
+                                            stage0_program.stdout,
+                                            current_program.stdout,
                                         )
                                     } else {
                                         output_lines_equal(
-                                            swift_program.stdout,
-                                            boot_program.stdout,
+                                            stage0_program.stdout,
+                                            current_program.stdout,
                                         )
                                     };
                                     if not runtime_outputs_match then {
@@ -1081,19 +1082,19 @@ private let run_single_case_differential(
                                             "failed",
                                             "diverge_runtime",
                                             "programs print different things -- " + first_output_difference(
-                                                swift_label,
-                                                swift_program.stdout,
-                                                boot_label,
-                                                boot_program.stdout,
+                                                stage0_label,
+                                                stage0_program.stdout,
+                                                current_label,
+                                                current_program.stdout,
                                             ),
-                                            swift_program.exit_code,
+                                            stage0_program.exit_code,
                                             start.elapsed().as_milliseconds(),
                                         );
                                     };
                                     return pass_result(
                                         info,
                                         start.elapsed().as_milliseconds(),
-                                        swift_program.exit_code,
+                                        stage0_program.exit_code,
                                     );
                                 },
                             };
@@ -1110,8 +1111,8 @@ public let run_single_case(
     info: CaseInfo,
     stop_requested: AtomicInt,
 ): CaseResult = {
-    if config.compiler_kind == "differential" then {
-        return run_single_case_differential(config, info, stop_requested);
+    if config.compiler_kind == "compat-diff" then {
+        return run_single_case_compat_diff(config, info, stop_requested);
     };
     let start = MonoTime.now();
     let timeout_secs = Int64(config.timeout_secs);

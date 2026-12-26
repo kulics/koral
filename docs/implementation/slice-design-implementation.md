@@ -21,9 +21,9 @@
 - C 钉扩展 `tests/runtime-cases/`：迁移 len 归零（防二次析构）、析构顺序、immortal 空块的
   retain/release/weak 早退、`free` 追踪器下的块账目。在案的 `refcount_release_race.c` 一族照走。
 
-### P1 编译器表示层（koralc + compiler-reference 双镜像）
+### P1 编译器表示层（koralc + native stage0 双镜像）
 
-- `[]T` / `[]mutable T` 类型拼写**落五面**：koralc 解析器+AST、compiler-reference 解析器+AST、
+- `[]T` / `[]mutable T` 类型拼写**落五面**：koralc 解析器+AST、native stage0 解析器+AST、
   `compiler/koralc/syntax`（koralfmt CST/打印/宽度估计 + doc 生成 destructures）、
   `docs/guide/grammar.bnf`、`tests/compiler-cases/`。漏 koralc/syntax 会被语料门拒收。
 - 类型规则：`[]mutable T → []T` 单向隐式收窄（公理 3 例外已登记）；两者非 `sendable`；

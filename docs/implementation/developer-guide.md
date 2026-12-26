@@ -8,8 +8,8 @@ At repository root:
 
 - `compiler/` — **the primary compiler implementation** (`koralc`), written in Koral and self-hosting.
   This is what you develop.
-- `compiler-reference/` — the **frozen legacy** Swift compiler (`koralc`): the current
-  bootstrap seed, reference oracle, and recovery path. Not a development target — see
+- `bootstrap/` — the **frozen legacy** pinned native stage0 (`koralc`): the current
+  bootstrap stage0, reference oracle, and recovery path. Not a development target — see
   "Compiler roles" below. Its removal is tracked, but not complete.
 - `std/` — standard library sources and runtime C files
 - `tests/` — shared integration cases (`compiler-cases/`) and the shared Koral test runner (`compiler-runner/`)
@@ -21,7 +21,7 @@ At repository root:
 
 ### Native prerequisites
 
-- Building the bridge compiler still needs Swift, `clang`, Git, and the platform C runtime
+- Building the bridge compiler still needs native stage0, `clang`, Git, and the platform C runtime
   toolchain.
 - On Linux, importing `std/url` links the runtime soname `libidn2.so.0` explicitly. Installing a
   distribution's `libidn2` development package is not required: the Koral C shim carries its
@@ -35,20 +35,20 @@ There are two compiler implementations and they are not equal.
 
 - **`compiler/` is the implementation under development.** Every functional change lands here first.
   It is written in Koral and self-hosts; it builds to `bin/compiler/koralc`.
-- **`compiler-reference/` is frozen.** During the bridge release it is kept as three things at once:
+- **`bootstrap/` is frozen.** During the bridge release it is kept as three things at once:
   1. the **reference oracle** — the differential gate compiles every case under both compilers and
      requires them to agree, so one-sided drift is caught even when both suites are green;
-  2. the **build seed** — it is what builds `bin/compiler` (and the test runner) from source;
+  2. the **build stage0** — it is what builds `bin/compiler` (and the test runner) from source;
   3. a **backup** — if the self-hosting chain breaks, this is the compiler that still works.
 
 Do not delete it from the current tree yet. A self-host fixed point already proves that `compiler/`
 is stable under its own output, but the repo still lacks a published, checksummed Koral stage0 and
-the stronger oracle duties have not all moved elsewhere. Deleting the Swift implementation before
+the stronger oracle duties have not all moved elsewhere. Deleting the pinned native stage0 before
 those gates are in place would trade the strongest cross-check for a fixed point that only proves
 the compiler is *stable under its own output*, not that it is *right*.
 
-The end state is different: a pinned previous Koral release becomes stage0, Swift stops being a build
-dependency, and `compiler-reference/` is archived and removed after the oracle migration has passed
+The end state is different: a pinned previous Koral release becomes stage0, native stage0 stops being a build
+dependency, and `bootstrap/` is archived and removed after the oracle migration has passed
 the release gates. The exact sequence, industry comparison, and deletion checklist live in
 [`bootstrap-productization.md`](bootstrap-productization.md).
 
@@ -62,15 +62,15 @@ the release gates. The exact sequence, industry comparison, and deletion checkli
   symbol names under different numbering rules, so a textual diff of the generated C would be pure
   noise. Behaviour is the contract; the C text is not.
 
-**When you may touch `compiler-reference/`:** only to keep the oracle honest — for example when the
+**When you may touch `bootstrap/`:** only to keep the oracle honest — for example when the
 primary implementation deliberately changes language behaviour and the frozen reference must follow
 so the two can keep being compared. Ordinary language work does **not** go there. A change to
-`compiler-reference/` is exceptional and should be reviewed as such.
+`bootstrap/` is exceptional and should be reviewed as such.
 
 > **Naming note.** The test runner's CLI predates these directory names and keeps them: the
-> `--compiler bootstrap` kind and the `--bootstrap-koralc <path>` flag mean **the self-hosting
-> compiler built from `compiler/`** (`bin/compiler/koralc`), and `--compiler swift` /
-> `--swift-koralc` mean the frozen seed in `compiler-reference/`. The flag names describe the
+> `--compiler current` kind and the `--current-koralc <path>` flag mean **the self-hosting
+> compiler built from `compiler/`** (`bin/compiler/koralc`), and `--compiler stage0` /
+> `--stage0-koralc` mean the pinned stage0 in `bootstrap/`. The flag names describe the
 > implementation language and are stable API; the directories above are the source of truth for
 > where the code lives.
 >
@@ -88,29 +88,29 @@ parser or codegen rewrite. Complete it in this order:
 2. **Introduce a pinned stage0 resolver.** Add a manifest with release/tag, source commit, platform,
    URL, size, SHA-256 and provenance. A downloader must reject mismatches and must not silently
    fall back to `PATH`, the local ignored `bin/compiler/koralc`, or a floating `latest`.
-3. **Run old and new bootstrap paths in parallel.** In this transition, stage0 Koral and the Swift
+3. **Run old and new bootstrap paths in parallel.** In this transition, stage0 Koral and the native stage0
    oracle build separate stage1 compilers; their suites and compatibility outputs must agree.
 4. **Switch the default.** Change `scripts/verify.sh`, `toolchain/koral/cmd_build.koral`, runner
    terminology and docs to use the pinned stage0. The stage0-built runner remains the trust boundary.
-5. **Retire Swift after the release gates.** Remove `compiler-reference/`, SwiftPM-specific discovery,
-   `swift` runner modes, and Swift-only docs only after two clean release / full-bootstrap cycles.
+5. **Retire native stage0 after the release gates.** Remove `bootstrap/`, native stage0-specific discovery,
+   `swift` runner modes, and native stage0-only docs only after two clean release / full-bootstrap cycles.
 
 Keep compiler-source syntax within the currently pinned stage0 subset. A language change that the old
 stage0 cannot parse needs a bridge release first; only advance the stage0 pin after that bridge has
 been independently published. Runtime / metadata format changes follow the same two-step
-reader/writer rule rather than changing the format and the seed in one commit.
+reader/writer rule rather than changing the format and the stage0 in one commit.
 
 The code and build surfaces affected by the cutover are:
 
 - `scripts/verify.sh` — stage0 resolution and stage0→1→2→3 order;
-- `toolchain/koral/cmd_build.koral` — remove `compiler-reference` discovery and use the verified cache;
+- `toolchain/koral/cmd_build.koral` — remove `native stage0` discovery and use the verified cache;
 - `tests/compiler-runner/` — implementation-independent compiler labels and a stage0/current
   compatibility comparison;
 - `compiler/koralc/driver/run.koral` — treat `clang` as an explicit dependency instead of relying on
-  a Swift toolchain as a way to find it;
+  a native stage0 toolchain as a way to find it;
 - release / CI configuration — native stage0 artifacts, checksum, provenance, and a clean
   reproducibility job;
-- `compiler-reference/` and all references to it — archive/remove only at the final retirement gate.
+- `bootstrap/` and all references to it — archive/remove only at the final retirement gate.
 
 ### Native release contract
 
@@ -156,35 +156,24 @@ replace the tag before the run starts.
 ### Build the Compiler
 
 `compiler/` is the implementation you build and use day to day. The self-host rounds already
-converge, but a clean checkout still needs a compiler to start: today that is the **frozen Swift
-seed** (`compiler-reference/`), so the commands below are the current bridge path. Never substitute
-an arbitrary ignored `bin/compiler/koralc` for a reproducible stage0; the pinned-release path is
-the planned replacement and is not implemented yet.
+converge, but a clean checkout still needs a compiler to start. The clean-start root is the pinned
+native release declared in `bootstrap/stage0.toml`. Never substitute an arbitrary ignored
+`bin/compiler/koralc` for a reproducible stage0.
 
 Both compilers have a **debug** and a **release** build mode. **Use release for running
 tests and for any repeated compilation work**; drop to debug only when you need to step
 through the compiler itself.
 
-The frozen seed is built with SwiftPM's two configurations:
+Resolve the pinned native stage0 and build the implementation:
 
 ```bash
-cd compiler-reference
-
-# debug   — unoptimized, for debugging the compiler itself
-swift build -c debug       # -> compiler-reference/.build/debug/koralc
-
-# release — optimized, for running tests and compiling anything large
-swift build -c release     # -> compiler-reference/.build/release/koralc
+STAGE0="$(python3 scripts/resolve-stage0.py --print koralc)"
+"$STAGE0" build \
+  --package-config compiler/koral.toml \
+  --target-module koralc \
+  --release \
+  -o bin/compiler
 ```
-
-The debug binary is roughly **6x slower** at generating C for a large package and **3.7x
-slower** end-to-end than the release one, so the choice is not cosmetic. Measured on
-`compiler/koral.toml`:
-
-| seed build | `emit-c` | `build` (codegen + clang) |
-|---|---|---|
-| `swift build -c debug` | 264.6 s | 303.1 s |
-| `swift build -c release` | 42.9 s | 81.9 s |
 
 Binaries produced from generated C have their own mode, selected by `koralc` flags that
 control the clang optimization level (`--debug` / `--release` / `--optimize <level>`,
@@ -199,8 +188,8 @@ koralc build app.koral -o out --optimize 3
 
 ### Run Tests
 
-The whole verification chain -- seed build and self-check, stage1 build,
-self-host fixed point, fixed-point differential oracle, samples, runtime and
+The whole verification chain -- stage0 resolution and self-check, stage1 build,
+self-host fixed point, compatibility oracle, samples, runtime and
 toolchain gates -- is one script:
 
 ```bash
@@ -211,48 +200,42 @@ It runs on macOS, Linux and Windows (Git Bash) and is the one entry point for
 "does this tree pass". Work files land in `.verify-work/`, not `/tmp`.
 
 For focused debugging, run the suite directly against `bin/compiler/koralc`.
-Build the seed and compiler once, then run it:
+Resolve stage0 once, build the compiler and runner, then add `--filter <name>`:
 
 ```bash
-cd compiler-reference && swift build -c release && cd ..
-compiler-reference/.build/release/koralc build --package-config compiler/koral.toml --target-module koralc --release -o bin/compiler
-compiler-reference/.build/release/koralc build --package-config tests/compiler-runner/koral.toml --target-module compiler_runner -o bin/compiler-test-runner
-./bin/compiler-test-runner/compiler_runner --compiler bootstrap --bootstrap-koralc bin/compiler/koralc -j=8
+STAGE0="$(python3 scripts/resolve-stage0.py --print koralc)"
+"$STAGE0" build --package-config compiler/koral.toml --target-module koralc --release -o bin/compiler
+"$STAGE0" build --package-config tests/compiler-runner/koral.toml --target-module compiler_runner -o bin/compiler-test-runner
+./bin/compiler-test-runner/compiler_runner --compiler current --current-koralc bin/compiler/koralc -j=8
 ```
-
-To debug a failing case, rebuild the seed with `swift build -c debug` and point
-`--swift-koralc` at `compiler-reference/.build/debug/koralc` instead. Add `--filter <name>` to
-run a single case, and `--verbose` to see the exact compiler command line.
 
 ### Run Shared Test Runner
 
 The shared integration test runner is implemented in Koral under `tests/compiler-runner/`.
-It defaults to `--compiler bootstrap` — the implementation under development. `--compiler swift`
-targets the frozen seed, `--compiler differential` runs both against each other, and
+It defaults to `--compiler current` — the implementation under development. `--compiler stage0`
+targets the pinned stage0, `--compiler compat-diff` runs both against each other, and
 `--compiler custom` takes any binary via `--compiler-bin`.
 
 Important trust boundary:
 
-- **The oracle and the test harness are built by the frozen reference, never by the implementation under test.** Use the seed `koralc` to build both `bin/compiler/koralc` and the test runner executable. If the compiler under test built the harness, a codegen defect in it would corrupt the very thing meant to catch it.
-- Run the seed-built runner against the seed-built `bin/compiler/koralc`.
+- **The oracle and the test harness are built by pinned stage0, never by the implementation under test.** Use the stage0 `koralc` to build both `bin/compiler/koralc` and the test runner executable. If the compiler under test built the harness, a codegen defect in it would corrupt the oracle.
+- Run the stage0-built runner against the stage0-built `bin/compiler/koralc`.
 - Do not rebuild the compiler with itself and then use that next-stage binary as the default test harness; that path is reserved for explicit self-hosting validation and is not assumed stable.
 
 ```bash
-# 1) Build the frozen seed (only when it changed or is missing) — see "Build the Compiler"
-cd compiler-reference
-swift build -c release
-cd ..
+# 1) Resolve the pinned stage0.
+STAGE0="$(python3 scripts/resolve-stage0.py --print koralc)"
 
-# 2) Build the compiler and the test runner WITH THE SEED (trust boundary above)
-compiler-reference/.build/release/koralc build --package-config compiler/koral.toml --target-module koralc --release -o bin/compiler
-compiler-reference/.build/release/koralc build --package-config tests/compiler-runner/koral.toml --target-module compiler_runner -o bin/compiler-test-runner
+# 2) Build the compiler and the test runner WITH stage0 (trust boundary above)
+"$STAGE0" build --package-config compiler/koral.toml --target-module koralc --release -o bin/compiler
+"$STAGE0" build --package-config tests/compiler-runner/koral.toml --target-module compiler_runner -o bin/compiler-test-runner
 
 # 3) PRIMARY GATE — the suite against bin/compiler/koralc
-./bin/compiler-test-runner/compiler_runner --compiler bootstrap --bootstrap-koralc bin/compiler/koralc -j=8
+./bin/compiler-test-runner/compiler_runner --compiler current --current-koralc bin/compiler/koralc -j=8
 
-# 4) Seed self-check + the differential oracle (when the seed or cross-compiler agreement is in scope)
-./bin/compiler-test-runner/compiler_runner --compiler swift --swift-koralc compiler-reference/.build/release/koralc -j=8
-./bin/compiler-test-runner/compiler_runner --compiler differential --swift-koralc compiler-reference/.build/release/koralc --bootstrap-koralc bin/compiler/koralc -j=8
+# 4) Stage0 self-check + compatibility oracle
+./bin/compiler-test-runner/compiler_runner --compiler stage0 --stage0-koralc "$STAGE0" -j=8
+./bin/compiler-test-runner/compiler_runner --compiler compat-diff --stage0-koralc "$STAGE0" --current-koralc bin/compiler/koralc -j=8
 ```
 
 Common options:
@@ -264,8 +247,8 @@ Common options:
 - `--timeout <sec>`: per-case timeout in seconds (default: `120`)
 - `--memory-limit <MB>`: per-case RSS ceiling (default: `1024`)
 - `--compiler-bin <path>`: explicit compiler executable path when `--compiler custom`
-- `--bootstrap-koralc <path>`: explicit path of the self-hosting compiler (built from `compiler/`)
-- `--swift-koralc <path>`: explicit Swift compiler executable path
+- `--current-koralc <path>`: explicit path of the self-hosting compiler (built from `compiler/`)
+- `--stage0-koralc <path>`: explicit pinned native stage0 executable path
 - `--compare-diagnostics`: accepted for compatibility — diagnostic comparison is now always on (see below)
 - `--report-file <path>`: write stable summary log (default: `tests/compiler-cases_output/_reports/latest-summary.log`)
 - `--verbose`: print per-case command lines
@@ -275,10 +258,10 @@ Examples:
 
 ```bash
 # Run only hello-related cases
-./bin/compiler-test-runner/compiler_runner --compiler bootstrap --bootstrap-koralc bin/compiler/koralc --filter hello
+./bin/compiler-test-runner/compiler_runner --compiler current --current-koralc bin/compiler/koralc --filter hello
 
 # Seed self-check — the frozen reference compiler
-./bin/compiler-test-runner/compiler_runner --compiler swift --swift-koralc compiler-reference/.build/release/koralc -j=8
+./bin/compiler-test-runner/compiler_runner --compiler stage0 --stage0-koralc "" -j=8
 
 # Point to a custom compiler path
 ./bin/compiler-test-runner/compiler_runner --compiler custom --compiler-bin path/to/koralc -j=8
@@ -315,7 +298,7 @@ Windows notes:
   runtime was compiled for, not from `OS` or any other environment variable --
   an env sniff returns "no" in a stripped environment and then `.exe` naming and
   PATH splitting both come out wrong.
-- The default self-hosting compiler path is auto-selected as `bin/compiler/koralc.exe`. A compiler path written the POSIX way (`bin/compiler/koralc`, `compiler-reference/.build/release/koralc`) still resolves: the test runner tries the literal path, then `.exe`, then the SwiftPM target-triple directory.
+- The default self-hosting compiler path is auto-selected as `bin/compiler/koralc.exe`. A compiler path written the POSIX way (`bin/compiler/koralc`, `""`) still resolves: the test runner tries the literal path, then `.exe`, then the native stage0 target-triple directory.
 - Both compilers resolve clang in this order: `KORAL_CLANG`, `clang` on PATH,
   the sibling clang next to a resolved `swift` / `swiftc`, then known platform
   locations. Set `KORAL_CLANG` to an absolute executable path for hermetic or
@@ -334,19 +317,19 @@ Windows notes:
 
 **1. `scripts/verify.sh` 是固定顺序，step 1 挂了会让后面全暗。**
 
-step 0 编 seed → step 1 seed EXPECT 自检 → step 2 seed→stage1 →
-step 3 自举不动点与结构钉子 → step 4 seed/fixed-point differential →
+step 0 编 stage0 → step 1 stage0 EXPECT 自检 → step 2 stage0→stage1 →
+step 3 自举不动点与结构钉子 → step 4 stage0/fixed-point differential →
 runtime、samples、STD 与 toolchain 门。
 `set -euo pipefail`，任何一步非零就停。所以「跑完 verify.sh」和「跑到了第几步」是两件事——
 看绿结果先确认日志里跑到第几步，别把 step 1 的绿当成全绿。
 
-stage1 只负责产生固定点，不再额外运行第二份 1482-case EXPECT suite；seed 已通过
-EXPECT，随后 differential 又要求 fixed-point 输出和诊断与 seed 精确一致，所以这份
+stage1 只负责产生固定点，不再额外运行第二份 1482-case EXPECT suite；stage0 已通过
+EXPECT，随后 differential 又要求 fixed-point 输出和诊断与 stage0 精确一致，所以这份
 重复门不会增加独立语义证据。stage1/fixed-point 调试可以单独跑主套件：
 
 ```bash
-compiler-reference/.build/release/koralc build --package-config compiler/koral.toml   --target-module koralc --release -o bin/compiler
-bin/compiler-test-runner/compiler_runner --compiler bootstrap   --bootstrap-koralc bin/compiler/koralc --timeout 60 -j 4 --report-file .verify-work/gate.log
+"" build --package-config compiler/koral.toml   --target-module koralc --release -o bin/compiler
+bin/compiler-test-runner/compiler_runner --compiler current   --current-koralc bin/compiler/koralc --timeout 60 -j 4 --report-file .verify-work/gate.log
 ```
 
 `--filter <substring>` 用于快速回环。最终仍要过一次全链。
@@ -365,7 +348,7 @@ bin/compiler-test-runner/compiler_runner --compiler bootstrap   --bootstrap-kora
 
 负向对照的症状要记进测试注释——它是「这条测试在守什么」的可验证陈述。
 
-**3. Swift 与 Koral 必须镜像，两侧同时改。**
+**3. native stage0 与 Koral 必须镜像，两侧同时改。**
 
 不能把任一侧当长期临时兼容层。改一侧时先看参照侧对应实现是什么形状；
 照抄参照的机制（键形状、双 key、守卫位置）比自己发明一套更不容易偏。
@@ -397,7 +380,7 @@ emitted-C 探针（weak_init_probe）、C 协议压测（runtime stress）——
 ### Compile Koral Programs
 
 Use the primary implementation (`bin/compiler/koralc`) unless you are specifically exercising the
-seed:
+stage0:
 
 ```bash
 # Build a manifest target module
@@ -416,19 +399,19 @@ bin/compiler/koralc emit-c --package-config path/to/koral.toml --target-module a
 bin/compiler/koralc build --package-config path/to/koral.toml --target-module app/main --no-std
 ```
 
-The frozen seed is reached the same way, just with its own binary:
+The pinned stage0 is reached the same way, just with its own binary:
 
 ```bash
-compiler-reference/.build/release/koralc build --package-config path/to/koral.toml --target-module app/main
-# or, once the seed is built:  cd compiler-reference && swift run koralc build ...
+"" build --package-config path/to/koral.toml --target-module app/main
+# or, once the stage0 is built:  cd native stage0 && swift run koralc build ...
 ```
 
 Which `koralc` does `koral build` pick? — the Koral build tool (`toolchain/koral`) resolves the
 compiler through `find_koralc()`, and **the primary implementation wins**. Under `$KORAL_HOME` it looks for, in order:
 `bin/compiler/koralc`, `bin/compiler-clone`, `bin/compiler-new`, `bin/koralc`, `$KORAL_HOME/koralc`,
-then — only as a last resort — the seed at `compiler-reference/.build/release/koralc` (or its
-Windows triple dir), and finally `compiler-reference/.build/debug/koralc`. Only if none of those
-exist does it fall back to `PATH`. So a fresh clone resolves to the seed until you build
+then — only as a last resort — the stage0 at `""` (or its
+Windows triple dir), and finally `""`. Only if none of those
+exist does it fall back to `PATH`. So a fresh clone resolves to the stage0 until you build
 `bin/compiler/koralc`, and to the primary implementation from then on.
 
 CLI shape in current implementation:
@@ -545,8 +528,8 @@ For late bootstrap failures, do not trust long shell chains that interleave gene
 Recommended flow:
 
 ```bash
-# 1) Build stage1 with the frozen seed
-compiler-reference/.build/release/koralc build --package-config compiler/koral.toml --target-module koralc --release -o bin/compiler
+# 1) Build stage1 with the pinned stage0
+"" build --package-config compiler/koral.toml --target-module koralc --release -o bin/compiler
 
 # 2) Generate stage2 C
 ./bin/compiler/koralc emit-c --package-config compiler/koral.toml --target-module koralc -o bin/compiler-stage2
@@ -578,7 +561,7 @@ What counts as "the chain works":
 1. **Every stage compiles.** Every C file in `koralc_modules.txt` must pass
    `clang` with zero errors, and all objects must link into a runnable binary.
 2. **A fixed point is reached.** Stage3 and stage4 must have the same manifest
-   and byte-identical C/H files. Stage2 is generated by the seed-built compiler
+   and byte-identical C/H files. Stage2 is generated by the stage0-built compiler
    and is allowed to differ; stage3 onward must stop moving. If they differ,
    `diff -qr` the generated C/H sets — the delta shows which symbols or layouts
    are not yet stable.
@@ -594,7 +577,7 @@ What counts as "the chain works":
    ```
 3. **The next-stage binary still works.** Run the shared suite against it:
    ```bash
-   ./bin/compiler-test-runner/compiler_runner --compiler bootstrap      --bootstrap-koralc bin/compiler-stage2/koralc --timeout 60 -j 8
+   ./bin/compiler-test-runner/compiler_runner --compiler current      --current-koralc bin/compiler-stage2/koralc --timeout 60 -j 8
    ```
    Use it for validation only — see the note below about not promoting a
    next-stage binary to the default harness.
@@ -683,7 +666,7 @@ cases=(
 )
 
 for case_name in "${cases[@]}"; do
-    ./bin/compiler-test-runner/compiler_runner --compiler bootstrap --bootstrap-koralc bin/compiler/koralc --filter "$case_name" --timeout 120
+    ./bin/compiler-test-runner/compiler_runner --compiler current --current-koralc bin/compiler/koralc --filter "$case_name" --timeout 120
 done
 ```
 
@@ -697,13 +680,13 @@ text; this guide does not restate it. Use its "Review Checklist" when adding or 
 ## Adding a New Type
 
 > **Scope of the recipes below**: the file names and steps in this cluster
-> ("Adding a New Type" through "Code Generation Development") are **seed-side**
-> (`compiler-reference/Sources/KoralCompiler/…`, Swift). Ordinary feature work lands in
+> ("Adding a New Type" through "Code Generation Development") are **stage0-side**
+> (`bootstrap/Sources/KoralCompiler/…`, native stage0). Ordinary feature work lands in
 > `compiler/` (Koral) first — the counterparts there are `compiler/koralc/sema/type_handler.koral`,
 > `sema/compiler_context.koral`, `sema/type_checker_*.koral`, `parser/core_precedence.koral`,
 > `codegen/c_identifier_utils.koral`, and the `Type`/`TypeHandler` equivalents in
-> `compiler/koralc/typed/` and `compiler/koralc/sema/`. Touch the seed when the change is to
-> the oracle/build seed itself or to close a differential gap on both sides in lockstep.
+> `compiler/koralc/typed/` and `compiler/koralc/sema/`. Touch the stage0 when the change is to
+> the oracle/build stage0 itself or to close a differential gap on both sides in lockstep.
 
 ### 1) Add a New `Type` Case
 
@@ -778,11 +761,11 @@ Add branches for the new type in:
 
 ### 6) Cross-Phase Touchpoint Checklist
 
-A new type family is not done when the seed compiles: the self-hosting compiler
+A new type family is not done when the stage0 compiles: the self-hosting compiler
 carries the same classification again in every phase, and the two sides must
-agree. Walk this list for each side (koralc file · seed file):
+agree. Walk this list for each side (koralc file · stage0 file):
 
-| Layer | koralc (`compiler/koralc/…`) | seed (`compiler-reference/Sources/KoralCompiler/…`) |
+| Layer | koralc (`compiler/koralc/…`) | stage0 (`bootstrap/Sources/KoralCompiler/…`) |
 | --- | --- | --- |
 | Type identity / layout | `sema/compiler_context.koral` (`get_layout_key`, `get_debug_name`, `contains_generic_parameter`) | `CompilerContext` (step 5) |
 | Typed AST shape | `typed/typed_ast.koral` + its printer | `Sema/TypedAST.swift`, `Sema/TypedASTPrinter.swift` |
@@ -798,7 +781,7 @@ treat this table as the definition of done; when touching a row, prefer
 routing the decision through the single-point queries -- `get_layout_key`,
 the `TypeHandler` registry, and the handle-family predicates
 (`type_is_*` in koralc's `sema/type_handler.koral`; `Type.isHandle` /
-`isTrackedHandle` / `isNonWeakHandle` in the seed) -- over adding another
+`isTrackedHandle` / `isNonWeakHandle` in the stage0) -- over adding another
 type switch that later phases will have to copy.
 
 ## Adding a New Semantic Analysis Pass
@@ -966,17 +949,17 @@ For failure cases, add `// EXPECT-ERROR: ...`; the test harness expects a non-ze
 
 How integration tests run (current behavior):
 
-- The shared runner executes the compiler binary you point it at (`--bootstrap-koralc` /
-  `--swift-koralc` / `--compiler-bin`), which defaults to `bin/compiler/koralc`.
+- The shared runner executes the compiler binary you point it at (`--current-koralc` /
+  `--stage0-koralc` / `--compiler-bin`), which defaults to `bin/compiler/koralc`.
 - Build before running tests:
 
 ```bash
-cd compiler-reference
-swift build -c release
+cd native stage0
+STAGE0="20 20 12 61 79 80 81 701 33 98 100 204 250 395 398 399 400python3 scripts/resolve-stage0.py --print koralc)"
 cd ..
-compiler-reference/.build/release/koralc build --package-config compiler/koral.toml --target-module koralc --release -o bin/compiler
-compiler-reference/.build/release/koralc build --package-config tests/compiler-runner/koral.toml --target-module compiler_runner -o bin/compiler-test-runner
-./bin/compiler-test-runner/compiler_runner --compiler bootstrap --bootstrap-koralc bin/compiler/koralc -j=8
+"" build --package-config compiler/koral.toml --target-module koralc --release -o bin/compiler
+"" build --package-config tests/compiler-runner/koral.toml --target-module compiler_runner -o bin/compiler-test-runner
+./bin/compiler-test-runner/compiler_runner --compiler current --current-koralc bin/compiler/koralc -j=8
 ```
 
 - Output assertions are comment-based — see "Current expectations syntax in case files" above
@@ -1015,11 +998,11 @@ File merge is spelled `using "./helper.koral";`
 
 ## Debugging Tips
 
-> **These recipes are for the seed compiler** (`compiler-reference/`, Swift). Ordinary
+> **These recipes are for the stage0 compiler** (`bootstrap/`, native stage0). Ordinary
 > development lands in `compiler/` (Koral) first — its counterparts live in
 > `compiler/koralc/` (`sema/type_handler.koral`, `sema/compiler_context.koral`,
-> `parser/core_precedence.koral`, `codegen/c_identifier_utils.koral`, …). Use the seed
-> recipes when debugging the oracle, the build seed, or a differential mismatch.
+> `parser/core_precedence.koral`, `codegen/c_identifier_utils.koral`, …). Use the stage0
+> recipes when debugging the oracle, the build stage0, or a differential mismatch.
 
 ### Print AST
 
@@ -1050,7 +1033,7 @@ print(diagnosticError.renderForCLI())
 ### Inspect Generated C
 
 ```bash
-# from inside compiler-reference/ (where Package.swift lives):
+# from inside bootstrap/ (where Package.swift lives):
 swift run koralc emit-c --package-config path/to/koral.toml --target-module app/main -o output/
 
 # or, from the repo root, with either compiler binary:
@@ -1080,7 +1063,7 @@ Design ruling — see [`../design/name-resolution.md`](../design/name-resolution
 
 ### How do I add a new intrinsic function?
 
-File names below are seed-side (`compiler-reference/`); mirror the change in `compiler/koralc/`.
+File names below are stage0-side (`bootstrap/`); mirror the change in `compiler/koralc/`.
 
 1. Add a new intrinsic case in `AST.swift`
 2. Add type checking in `TypeCheckerExpressions.swift`
@@ -1128,45 +1111,45 @@ Use these files as the authoritative references:
 1. **Document first**: update the governing doc in `docs/` (which one is decided by `docs/README.md`), or `tests/README.md` / toolchain docs when behavior, workflow, or validation steps change.
 2. **Update implementation**: change compiler/runtime/toolchain code only after the doc baseline is updated.
 3. **Update tests**: update existing expectations or add regression coverage before merge.
-4. **Validate the build order**: rebuild the seed if it changed, rebuild the compiler with the seed, then run the shared runner against `bin/compiler/koralc` (primary) and the seed self-check.
+4. **Validate the build order**: rebuild the stage0 if it changed, rebuild the compiler with the stage0, then run the shared runner against `bin/compiler/koralc` (primary) and the stage0 self-check.
 5. **Validate samples**: build representative samples after compiler/runtime changes.
 6. **Validate toolchain**: run formatter and/or doc-generator validation when formatting rules, std surface, or generated docs are affected.
 7. **Self-review**: confirm the diff aligns with the updated docs and the checklist below.
 
 ### Ordering rules
 
-#### Compiler changes (primary first; seed-built artifacts)
+#### Compiler changes (primary first; stage0-built artifacts)
 
 Use this order when changing compiler, std, runtime, or test-runner behavior. The suite you
-optimize for is the **bootstrap** one; the seed builds the artifacts but is not the gate.
+optimize for is the **bootstrap** one; the stage0 builds the artifacts but is not the gate.
 
 ```bash
-# 1) Build the frozen seed (only when it changed or is missing)
-cd compiler-reference
-swift build -c release
+# 1) Build the pinned stage0 (only when it changed or is missing)
+cd native stage0
+STAGE0="20 20 12 61 79 80 81 701 33 98 100 204 250 395 398 399 400python3 scripts/resolve-stage0.py --print koralc)"
 cd ..
 
 # 2) Build bootstrap and the shared test runner WITH THE SEED (trust boundary above)
-compiler-reference/.build/release/koralc build --package-config compiler/koral.toml --target-module koralc --release -o bin/compiler
-compiler-reference/.build/release/koralc build --package-config tests/compiler-runner/koral.toml --target-module compiler_runner -o bin/compiler-test-runner
+"" build --package-config compiler/koral.toml --target-module koralc --release -o bin/compiler
+"" build --package-config tests/compiler-runner/koral.toml --target-module compiler_runner -o bin/compiler-test-runner
 
 # 3) PRIMARY GATE — run the suite against bin/compiler/koralc
-./bin/compiler-test-runner/compiler_runner --compiler bootstrap --bootstrap-koralc bin/compiler/koralc -j=8
+./bin/compiler-test-runner/compiler_runner --compiler current --current-koralc bin/compiler/koralc -j=8
 
-# 4) Seed self-check and the differential oracle, when the seed or cross-compiler agreement is in scope
-./bin/compiler-test-runner/compiler_runner --compiler swift --swift-koralc compiler-reference/.build/release/koralc -j=8
-./bin/compiler-test-runner/compiler_runner --compiler differential --swift-koralc compiler-reference/.build/release/koralc --bootstrap-koralc bin/compiler/koralc -j=8
+# 4) Seed self-check and the differential oracle, when the stage0 or cross-compiler agreement is in scope
+./bin/compiler-test-runner/compiler_runner --compiler stage0 --stage0-koralc "" -j=8
+./bin/compiler-test-runner/compiler_runner --compiler compat-diff --stage0-koralc "" --current-koralc bin/compiler/koralc -j=8
 ```
 
 Do not use a bootstrap-built next-stage binary as the default test harness unless the task is explicitly self-hosting validation.
 
 #### Bootstrap changes
 
-When changing `compiler/` sources only, the seed is frozen and does not need rebuilding. Rebuild
-in the same seed-first order:
+When changing `compiler/` sources only, the stage0 is frozen and does not need rebuilding. Rebuild
+in the same stage0-first order:
 
-1. rebuild the compiler with the frozen seed (skip the seed rebuild unless it changed),
-2. rerun the shared test runner for `--compiler bootstrap` and relevant buckets,
+1. rebuild the compiler with the pinned stage0 (skip the stage0 rebuild unless it changed),
+2. rerun the shared test runner for `--compiler current` and relevant buckets,
 3. run the self-host chain when parser, MIR lowering, mono, or codegen is touched.
 
 ### Samples verification
@@ -1231,11 +1214,11 @@ through `koral` keeps the production and test targets on the same source graph.
 ### PR/change checklist
 
 - [ ] The governing doc was updated before or alongside the code change.
-- [ ] The change lands in `compiler/` first; `compiler-reference/` is touched only to keep the frozen oracle honest.
-- [ ] Build provenance holds: the oracle and the test harness are built by the frozen seed, never by the implementation under test.
+- [ ] The change lands in `compiler/` first; `bootstrap/` is touched only to keep the frozen oracle honest.
+- [ ] Build provenance holds: the oracle and the test harness are built by the pinned stage0, never by the implementation under test.
 - [ ] A bootstrap-related change keeps the current stage0 subset and does not promote an unverified
-      local compiler into a new seed.
-- [ ] The shared test runner passes for **`--compiler bootstrap` (the primary implementation)** and the seed self-check when affected.
+      local compiler into a new stage0.
+- [ ] The shared test runner passes for **`--compiler current` (the primary implementation)** and the stage0 self-check when affected.
 - [ ] Samples are built when the compiler/runtime surface changes.
 - [ ] Toolchain validation is rerun when formatting or docs are affected.
 - [ ] The final diff documents the exact verification performed.

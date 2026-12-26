@@ -1,22 +1,21 @@
 using "std" { ... };
 using "std/os" { ... };
 
-private let default_bootstrap_koralc_path(): Path = {
+private let default_current_koralc_path(): Path = {
     if host_os().is_windows() then {
         return "bin/compiler/koralc.exe".to_path();
     };
     return "bin/compiler/koralc".to_path();
 };
 
-private let default_swift_koralc_path(): Path = {
-    // The frozen reference compiler (compiler-reference/) is the current
-    // bridge seed and oracle. A pinned Koral stage0 replaces it at cutover.
-    // Release matches every documented invocation and CI -- debug is ~6x
-    // slower at generating C and is only for stepping through the compiler.
+private let default_stage0_koralc_path(): Path = {
+    // scripts/verify.sh and scripts/release-gate.sh pass an explicit,
+    // checksummed native stage0 path. This fallback is only for direct runner
+    // invocations that opt into a cached package layout.
     if host_os().is_windows() then {
-        return "compiler-reference/.build/release/koralc.exe".to_path();
+        return "bin/stage0/koralc.exe".to_path();
     };
-    return "compiler-reference/.build/release/koralc".to_path();
+    return "bin/stage0/koralc".to_path();
 };
 
 private let parse_int(value: String, flag_name: String): Result[Int] = {
@@ -33,11 +32,10 @@ private let make_absolute(base: Path, path: Path): Path = {
 /// Resolve a compiler path that was written the POSIX way.
 ///
 /// Every documented invocation spells these without an extension
-/// (`bin/compiler/koralc`, `compiler-reference/.build/release/koralc`), and CI
-/// copies that spelling. On Windows the artifact is `*.exe`, and SwiftPM may
-/// also put it under the target-triple directory with no `release` symlink. So
-/// try the literal path first -- if the caller gave an exact existing file, use
-/// it -- then the `.exe` spelling, then the triple-dir spelling.
+/// (`bin/compiler/koralc`, `.verify-work/stage0/.../bin/koralc`), and CI copies
+/// that spelling. On Windows the artifact is `*.exe`. Try the literal path
+/// first -- if the caller gave an exact existing file, use it -- then the
+/// `.exe` spelling.
 private let resolve_compiler_path(path: Path): Path = {
     if path_exists(path) then {
         return path;
@@ -46,14 +44,6 @@ private let resolve_compiler_path(path: Path): Path = {
         let exe_path = path.with_ext_name(".exe");
         if path_exists(exe_path) then {
             return exe_path;
-        };
-        // SwiftPM: .build/release/koralc -> .build/x86_64-unknown-windows-msvc/release/koralc.exe
-        let parent = path.dir_name();
-        let triple_path = parent.dir_name().join("x86_64-unknown-windows-msvc").join(
-            parent.base_name(),
-        ).join(path.base_name()).with_ext_name(".exe");
-        if path_exists(triple_path) then {
-            return triple_path;
         };
     };
     return path;
@@ -70,15 +60,17 @@ public let print_usage(): Void =
         usage: compiler-test-runner [options]
         options:
           --cases <dir>                cases root (default: tests/compiler-cases)
-          --compiler <kind>            compiler kind: bootstrap|swift|custom|differential (default: bootstrap)
+          --compiler <kind>            compiler kind: current|stage0|custom|compat-diff (default: current)
           --filter <substring>         run only matching case name/path
           -j <N> | -j=<N>              parallel workers (default: 1)
           --timeout <sec>              per-case timeout seconds (default: 120)
           --memory-limit <MB>          per-case memory limit in MB (default: 1024)
           --compiler-bin <path>        compiler executable path when --compiler custom
-          --bootstrap-koralc <path>    bootstrap compiler executable path
-          --swift-koralc <path>        swift compiler executable path
-          --compare-diagnostics        with --compiler differential, also require the two
+          --current-koralc <path>      current compiler executable path
+          --stage0-koralc <path>       pinned stage0 compiler executable path
+          --bootstrap-koralc <path>    compatibility alias for --current-koralc
+          --swift-koralc <path>        compatibility alias for --stage0-koralc
+          --compare-diagnostics        with --compiler compat-diff, also require the two
                                        compilers to say exactly the same thing (already the
                                        default; accepted so existing invocations keep working)
           --report-file <path>         write stable summary log (default: tests/compiler-cases_output/_reports/latest-summary.log)
@@ -100,10 +92,10 @@ public let parse_runner_config(): Result[RunnerConfig] = {
     let mutable jobs = 1;
     let mutable timeout_secs = 120;
     let mutable memory_limit_mb = 1024;
-    let mutable compiler_kind = "bootstrap";
+    let mutable compiler_kind = "current";
     let mutable compiler_bin_opt = Option[Path].None();
-    let mutable bootstrap_koralc = default_bootstrap_koralc_path();
-    let mutable swift_koralc = default_swift_koralc_path();
+    let mutable current_koralc = default_current_koralc_path();
+    let mutable stage0_koralc = default_stage0_koralc_path();
     let mutable report_file_opt = Option[Path].None();
     // Diagnostic text is part of what the two compilers must agree on, so the
     // differential gate compares it by default rather than relying on the caller
@@ -138,12 +130,20 @@ public let parse_runner_config(): Result[RunnerConfig] = {
                 return Result[RunnerConfig].Error("missing value for --compiler");
             };
             let value = argv[i];
-            if value != "bootstrap" and value != "swift" and value != "custom" and value != "differential" then {
+            if value != "current" and value != "stage0" and value != "custom" and value != "compat-diff" and value != "bootstrap" and value != "swift" and value != "differential" then {
                 return Result[RunnerConfig].Error(
                     "invalid value for --compiler: " + value,
                 );
             };
-            compiler_kind = value;
+            let mutable canonical_kind = value;
+            if value == "bootstrap" then {
+                canonical_kind = "current";
+            } else if value == "swift" then {
+                canonical_kind = "stage0";
+            } else if value == "differential" then {
+                canonical_kind = "compat-diff";
+            };
+            compiler_kind = canonical_kind;
             i += 1;
             continue;
         };
@@ -198,24 +198,24 @@ public let parse_runner_config(): Result[RunnerConfig] = {
             continue;
         };
 
-        if arg == "--bootstrap-koralc" then {
+        if arg == "--current-koralc" or arg == "--bootstrap-koralc" then {
             i += 1;
             if i >= argv.count() then {
                 return Result[RunnerConfig].Error(
-                    "missing value for --bootstrap-koralc",
+                    "missing value for --current-koralc",
                 );
             };
-            bootstrap_koralc = argv[i].to_path();
+            current_koralc = argv[i].to_path();
             i += 1;
             continue;
         };
 
-        if arg == "--swift-koralc" then {
+        if arg == "--stage0-koralc" or arg == "--swift-koralc" then {
             i += 1;
             if i >= argv.count() then {
-                return Result[RunnerConfig].Error("missing value for --swift-koralc");
+                return Result[RunnerConfig].Error("missing value for --stage0-koralc");
             };
-            swift_koralc = argv[i].to_path();
+            stage0_koralc = argv[i].to_path();
             i += 1;
             continue;
         };
@@ -270,10 +270,10 @@ public let parse_runner_config(): Result[RunnerConfig] = {
     };
 
     let abs_cases_root = make_absolute(run_root, cases_root);
-    let abs_bootstrap_koralc = resolve_compiler_path(
-        make_absolute(run_root, bootstrap_koralc),
+    let abs_current_koralc = resolve_compiler_path(
+        make_absolute(run_root, current_koralc),
     );
-    let abs_swift_koralc = resolve_compiler_path(make_absolute(run_root, swift_koralc));
+    let abs_stage0_koralc = resolve_compiler_path(make_absolute(run_root, stage0_koralc));
     let output_root = default_output_root(run_root);
     let default_report_file = output_root.join("_reports").join("latest-summary.log").normalize(
     );
@@ -283,12 +283,12 @@ public let parse_runner_config(): Result[RunnerConfig] = {
     };
 
     let compiler_bin = when compiler_kind in {
-        "bootstrap" then abs_bootstrap_koralc,
-        "swift" then abs_swift_koralc,
+        "current" then abs_current_koralc,
+        "stage0" then abs_stage0_koralc,
         // Differential mode drives both compilers through their own fields;
         // `compiler_bin` is only read by the single-compiler path and by the
         // up-front existence check, which this mode overrides to check both.
-        "differential" then abs_swift_koralc,
+        "compat-diff" then abs_stage0_koralc,
         "custom" then when compiler_bin_opt in {
             .Some(path) then resolve_compiler_path(make_absolute(run_root, path)),
             .None() then {
@@ -314,8 +314,8 @@ public let parse_runner_config(): Result[RunnerConfig] = {
             memory_limit_mb,
             compiler_kind,
             compiler_bin,
-            abs_bootstrap_koralc,
-            abs_swift_koralc,
+            abs_current_koralc,
+            abs_stage0_koralc,
             compare_diagnostics,
             verbose,
         ),

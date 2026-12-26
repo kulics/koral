@@ -183,7 +183,7 @@ parse_expression  := 操作数 层尾
 ## 实现与看护
 
 三个前端同批实现，诊断文本逐字相同：`compiler/koralc/parser/core_precedence.koral`、
-`compiler-reference/Sources/KoralCompiler/Parser/ParserExpressions.swift`、
+`bootstrap/Sources/KoralCompiler/Parser/ParserExpressions.swift`、
 `compiler/koralc/syntax/parser.koral`。
 
 看护两侧：编译器侧有拒绝诊断、括号跨层求值、层内优先级的回归用例，formatter 侧有

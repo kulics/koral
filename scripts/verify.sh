@@ -8,16 +8,15 @@
 #
 # Invariants that must NOT move (each is a kind of evidence; see also
 # docs/implementation/bootstrap-productization.md):
-#   * Trust boundary: during the Swift bridge, the harness is built by the
-#     frozen seed, never by the implementation under test, and before any suite
-#     verdict runs. After cutover this role moves to pinned Koral stage0.
-#   * seed self-check is the EXPECT oracle; the fixed-point compiler is later
+#   * Trust boundary: the harness is built by pinned Koral stage0, never by the
+#     implementation under test, and before any suite verdict runs.
+#   * stage0 self-check is the EXPECT oracle; the fixed-point compiler is later
 #     required to match that oracle byte-for-byte at the diagnostic/output
 #     boundary.
 #   * The fixed-point binary owns all post-bootstrap semantic checks and pins;
 #     stage1 exists to produce that binary, not as a second full-suite gate.
-#   * The differential oracle compares the seed oracle to the fixed-point
-#     compiler; seed + exact differential supplies the EXPECT evidence
+#   * The compatibility oracle compares the stage0 oracle to the fixed-point
+#     compiler; stage0 + exact compatibility comparison supplies the EXPECT evidence
 #     without duplicate stage1/stage2 EXPECT passes.
 #   * Nothing that needs $BOOTSTRAP may run before step 2 builds it.
 #
@@ -56,6 +55,20 @@ else
   WIN_STACK=""
 fi
 
+case "$(uname -m 2>/dev/null)" in
+  arm64|ARM64|aarch64) ARCH_NAME="aarch64" ;;
+  x86_64|AMD64) ARCH_NAME="x86_64" ;;
+  *) echo "error: unsupported verification architecture: $(uname -m)" >&2; exit 1 ;;
+esac
+if [ "$WINDOWS" = "1" ]; then
+  OS_NAME="windows"
+elif uname -s 2>/dev/null | grep -q '^Darwin$'; then
+  OS_NAME="macos"
+else
+  OS_NAME="linux"
+fi
+TARGET="$OS_NAME-$ARCH_NAME"
+
 resolve_executable() {
   local value="$1"
   local found
@@ -79,7 +92,7 @@ resolve_executable() {
 }
 
 resolve_clang() {
-  local candidate swift_path swift_real
+  local candidate
   if [ -n "${KORAL_CLANG:-}" ]; then
     candidate="$(resolve_executable "$KORAL_CLANG" || true)"
     if [ -z "$candidate" ]; then
@@ -96,18 +109,6 @@ resolve_clang() {
     return 0
   fi
 
-  for swift_tool in swift swiftc; do
-    swift_path="$(command -v "$swift_tool" 2>/dev/null || true)"
-    if [ -n "$swift_path" ]; then
-      swift_real="$(readlink -f "$swift_path" 2>/dev/null || printf '%s\n' "$swift_path")"
-      candidate="$(dirname "$swift_real")/clang${EXE}"
-      if [ -f "$candidate" ] && [ -x "$candidate" ]; then
-        printf '%s\n' "$candidate"
-        return 0
-      fi
-    fi
-  done
-
   if [ "$WINDOWS" = "1" ]; then
     CLANG_FALLBACKS=(
       "/c/Program Files/LLVM/bin/clang.exe"
@@ -117,8 +118,6 @@ resolve_clang() {
     CLANG_FALLBACKS=(
       "/usr/bin/clang"
       "/usr/local/bin/clang"
-      "/opt/swift/usr/bin/clang"
-      "/usr/local/swift/usr/bin/clang"
       "/opt/homebrew/opt/llvm/bin/clang"
       "/usr/local/opt/llvm/bin/clang"
     )
@@ -130,7 +129,7 @@ resolve_clang() {
     fi
   done
 
-  echo "error: Could not find clang. Set KORAL_CLANG, put clang on PATH, or install the Swift toolchain's clang." >&2
+  echo "error: Could not find clang. Set KORAL_CLANG or put clang on PATH." >&2
   return 1
 }
 
@@ -234,15 +233,10 @@ else
   LINK_LIBS="-lm -lpthread"
 fi
 
-SEED="compiler-reference/.build/release/koralc$EXE"
+STAGE0=""
 BOOTSTRAP="bin/compiler/koralc$EXE"
 RUNNER="bin/compiler-test-runner/compiler_runner$EXE"
 KORAL_TOOL="$ROOT/bin/koral-tool/koral$EXE"
-if [ "$WINDOWS" = "1" ] && command -v cygpath >/dev/null 2>&1; then
-  export KORAL_HOME="$(cygpath -w "$ROOT")"
-else
-  export KORAL_HOME="$ROOT"
-fi
 
 pin_koral_compiler() {
   local path="$1"
@@ -268,38 +262,68 @@ mkdir -p "$WORK"
 
 say() { printf '\n=== %s ===\n' "$*"; }
 
-# ── 0) build the frozen seed ─────────────────────────────────────────────────
-say "0. build frozen seed"
-swift build -c release --package-path compiler-reference
-
-if [ ! -f "$SEED" ]; then
-  echo "error: seed binary not found at $SEED" >&2
-  echo "       SwiftPM writes to .build/<triple>/release/; the release symlink may be missing" >&2
-  # Fall back to the target-triple directory.
-  TRIPLE_SEED="$(echo compiler-reference/.build/*/release/koralc$EXE 2>/dev/null | head -1)"
-  if [ -n "$TRIPLE_SEED" ] && [ -f "$TRIPLE_SEED" ]; then
-    SEED="$TRIPLE_SEED"
-    echo "       using $SEED"
-  else
+# ── 0) resolve the pinned native stage0 ─────────────────────────────────────
+say "0. resolve pinned stage0"
+if [ -n "${KORAL_STAGE0:-}" ]; then
+  STAGE0="$(resolve_executable "$KORAL_STAGE0" || true)"
+  if [ -z "$STAGE0" ]; then
+    echo "error: KORAL_STAGE0 does not name an executable: $KORAL_STAGE0" >&2
     exit 1
   fi
+  STAGE0_HOME="$(cd "$(dirname "$STAGE0")/.." && pwd -P)"
+  for required in \
+    "bin/koralc$EXE" \
+    VERSION \
+    std/koral.toml \
+    std/koral_runtime.c \
+    std/runtime/koral_runtime_os.c \
+    std/runtime/koral_runtime_process.c \
+    std/runtime/koral_runtime_thread.c \
+    std/runtime/koral_runtime_net.c \
+    std/runtime/koral_runtime_unicode.c
+  do
+    if [ ! -f "$STAGE0_HOME/$required" ]; then
+      echo "error: KORAL_STAGE0 must reference a complete extracted release; missing $required" >&2
+      exit 1
+    fi
+  done
+  if [ "$WINDOWS" = "1" ] && command -v cygpath >/dev/null 2>&1; then
+    STAGE0_KORAL_HOME="$(cygpath -w "$STAGE0_HOME")"
+  else
+    STAGE0_KORAL_HOME="$STAGE0_HOME"
+  fi
+else
+  STAGE0_PACKAGE="$(python3 scripts/resolve-stage0.py \
+    --manifest bootstrap/stage0.toml \
+    --cache-dir "$WORK/stage0" \
+    --target "$TARGET" \
+    --print package)"
+  STAGE0_HOME="$STAGE0_PACKAGE"
+  STAGE0="$STAGE0_HOME/bin/koralc$EXE"
+  if [ "$WINDOWS" = "1" ] && command -v cygpath >/dev/null 2>&1; then
+    STAGE0_KORAL_HOME="$(cygpath -w "$STAGE0_HOME")"
+  else
+    STAGE0_KORAL_HOME="$STAGE0_HOME"
+  fi
 fi
+test -f "$STAGE0" && test -x "$STAGE0"
+export KORAL_HOME="$STAGE0_KORAL_HOME"
 
 # ── 0b) repo hygiene gates (cheap; run first) ─
 # Doc freshness, the formatter self-test and project layout are
 # repo-consistency questions about the tree, not verdicts on the
 # implementation -- they need no suite and no bootstrap. Built with the
-# SEED (fast) and run before every heavy stage so a stale docs/api page
+# stage0 (fast) and run before every heavy stage so a stale docs/api page
 # or a stray .koral file fails the chain in the first minutes instead of
 # the last.
-# Build the project tool itself with the frozen seed, then use that tool for
+# Build the project tool itself with pinned stage0, then use that tool for
 # every non-bootstrap toolchain package. Pin the child compiler so a stale
 # bin/compiler cannot influence these cheap gates.
-say "0b. build project tool (with the seed)"
-"$SEED" build \
+say "0b. build project tool (with stage0)"
+"$STAGE0" build \
   --package-config toolchain/koral/koral.toml \
   --target-module koral -o bin/koral-tool
-pin_koral_compiler "$ROOT/$SEED"
+pin_koral_compiler "$STAGE0"
 
 say "0b. generated project smoke"
 (
@@ -317,7 +341,7 @@ for source in \
   benchmarks/regression/*/main.koral \
   benchmarks/compress/main.koral
 do
-  "$SEED" check "$source" --std-config std/koral.toml
+  "$STAGE0" check "$source" --std-config std/koral.toml
 done
 
 say "0b. repo hygiene: toolchain"
@@ -353,25 +377,31 @@ for pkg in compiler std tests/compiler-runner; do
 done
 echo "project layout OK"
 
-# Trust boundary: the harness is built by the frozen reference, never by the
+# Trust boundary: the harness is built by pinned stage0, never by the
 # implementation under test.
-say "0c. build test harness (with the seed)"
-"$SEED" build \
+say "0c. build test harness (with stage0)"
+"$STAGE0" build \
   --package-config tests/compiler-runner/koral.toml \
   --target-module compiler_runner \
   -o bin/compiler-test-runner
 
-# ── 1) seed self-check ────────────────────────────────────────────────────────
-say "1. seed self-check"
-"$RUNNER" \
-  --compiler swift \
-  --swift-koralc "$SEED" \
-  --timeout $CASE_TIMEOUT -j 8 \
-  --report-file "$WORK/1-seed.log"
+if [ "$WINDOWS" = "1" ] && command -v cygpath >/dev/null 2>&1; then
+  export KORAL_HOME="$(cygpath -w "$ROOT")"
+else
+  export KORAL_HOME="$ROOT"
+fi
 
-# ── 2) build stage1 from the seed ─────────────────────────────────────────────
-say "2. seed -> stage1"
-"$SEED" build \
+# ── 1) stage0 self-check ────────────────────────────────────────────────────
+say "1. stage0 self-check"
+"$RUNNER" \
+  --compiler stage0 \
+  --stage0-koralc "$STAGE0" \
+  --timeout $CASE_TIMEOUT -j 8 \
+  --report-file "$WORK/1-stage0.log"
+
+# ── 2) build stage1 from stage0 ─────────────────────────────────────────────
+say "2. stage0 -> stage1"
+KORAL_HOME="$STAGE0_KORAL_HOME" "$STAGE0" build \
   --package-config compiler/koral.toml \
   --target-module koralc \
   --release \
@@ -393,7 +423,7 @@ test ! -e "$WORK/s3/koralc.c"
 # s2's binary IS the self-hosted compiler at its fixed point.
 PIN_KORALC="$WORK/s2/koralc$EXE"
 
-# Fixed point. When the self-built stage reproduces the seed-built stage's C
+# Fixed point. When the self-built stage reproduces the stage0-built stage's C
 # byte-for-byte (s2 == s3) the chain has already converged: s4 = emit(binary(s3.c))
 # = emit(binary(s2.c)) = s3.c holds trivially (deterministic clang + emit), so
 # the third emit-c -- and the s3 binary itself -- are redundant. Only when
@@ -493,15 +523,15 @@ grep -q "panic_list_index" "$WORK/cold-panic/slot-body.txt" || {
 echo "cold panic pin OK"
 
 # ── 4) the differential oracle ────────────────────────────────────────────────
-# The seed passes the hand-written EXPECT suite above. The differential then
+# The stage0 passes the hand-written EXPECT suite above. The differential then
 # requires the fixed-point compiler to match that oracle exactly, diagnostic
 # text included. Together these are equivalent to a separate fixed-point
 # EXPECT pass without rerunning all 1482 cases again.
 say "4. differential oracle"
 "$RUNNER" \
-  --compiler differential \
-  --swift-koralc "$SEED" \
-  --bootstrap-koralc "$PIN_KORALC" \
+  --compiler compat-diff \
+  --stage0-koralc "$STAGE0" \
+  --current-koralc "$PIN_KORALC" \
   --timeout $CASE_TIMEOUT -j 8 \
   --report-file "$WORK/4-differential.log"
 
@@ -616,7 +646,7 @@ else
   compile_runtime_objects "$WORK/rt_tsan" -fsanitize=thread
   RT_TSAN_OBJECTS=("${RUNTIME_OBJECTS[@]}")
   # A bare TSan link suffices on macOS and on toolchains whose TSan runtime
-  # does not reference libdispatch. The Swift toolchain's clang on Linux does
+  # does not reference libdispatch. The LLVM clang's clang on Linux does
   # (its compiler-rt is built with the libdispatch interceptors), and those
   # pull in dispatch_* / _Block_* symbols a plain C link does not provide.
   # The toolchain ships both libraries -- retry with them when the bare link
@@ -626,18 +656,6 @@ else
       "${RT_TSAN_OBJECTS[@]}" -o "$WORK/str_region_race$EXE" \
       -Wno-everything -O1 $RT_LIBS $WIN_STACK 2> "$WORK/tsan_link.err"; then
     TSAN_LINK_OK=1
-  else
-    CLANG_REAL="$(readlink -f "$CLANG")"
-    SWIFT_LIB_DIR="$(cd "$(dirname "$CLANG_REAL")/../lib/swift/linux" 2>/dev/null && pwd)"
-    if [ -n "$SWIFT_LIB_DIR" ] && [ -f "$SWIFT_LIB_DIR/libdispatch.so" ]; then
-      if "$CLANG" -I std -fsanitize=thread tests/runtime-cases/str_region_race.c \
-          "${RT_TSAN_OBJECTS[@]}" -o "$WORK/str_region_race$EXE" \
-          -Wno-everything -O1 $RT_LIBS $WIN_STACK \
-          -L"$SWIFT_LIB_DIR" -ldispatch -lBlocksRuntime \
-          -Wl,-rpath,"$SWIFT_LIB_DIR"; then
-        TSAN_LINK_OK=1
-      fi
-    fi
   fi
   if [ "$TSAN_LINK_OK" != "1" ]; then
     echo "error: TSan link failed for str_region_race (the sanitizer run is the pin)" >&2
@@ -658,7 +676,7 @@ fi
 echo "weak init contract OK"
 
 # WP-3 RC count pins (concurrency-design.md P6): the ARC optimizations are
-# koralc-side -- the frozen seed is the semantic referee and carries none --
+# koralc-side -- the frozen stage0 is the semantic referee and carries none --
 # so the exact retain/release counts are pinned here against a bootstrap
 # build, not in the shared suite (which needs identical output either way).
 # The instrumentation is compiled out of every normal build (KORAL_RC_STATS),
@@ -847,13 +865,7 @@ if [ "$WINDOWS" = "0" ]; then
   RT_TSAN_FIBER_OBJECTS=("${RUNTIME_OBJECTS[@]}")
   "$CLANG" -I std -fsanitize=thread tests/runtime-cases/vthread_sched_pin.c \
     "${RT_TSAN_FIBER_OBJECTS[@]}" -o "$WORK/vthread_sched_tsan$EXE" \
-    -Wno-everything -O1 $RT_LIBS $WIN_STACK \
-    || "$CLANG" -I std -fsanitize=thread tests/runtime-cases/vthread_sched_pin.c \
-    "${RT_TSAN_FIBER_OBJECTS[@]}" -o "$WORK/vthread_sched_tsan$EXE" \
-    -Wno-everything -O1 $RT_LIBS $WIN_STACK \
-    -L"$(dirname "$(readlink -f "$CLANG")")/../lib/swift/linux" \
-    -ldispatch -lBlocksRuntime \
-    -Wl,-rpath,"$(dirname "$(readlink -f "$CLANG")")/../lib/swift/linux"
+    -Wno-everything -O1 $RT_LIBS $WIN_STACK
   "$WORK/vthread_sched_tsan$EXE" > "$WORK/vthread_sched_tsan.out" 2>&1 || {
     echo "sanitizer pin failed: vthread_sched under TSan (see $WORK/vthread_sched_tsan.out)" >&2
     exit 1; }
@@ -1037,13 +1049,13 @@ echo "samples OK"
 
 say "std/testing: dual-compiler matrix"
 TEST_OUT="$WORK/testing"
-mkdir -p "$TEST_OUT/seed" "$TEST_OUT/fixed"
+mkdir -p "$TEST_OUT/stage0" "$TEST_OUT/fixed"
 
 # The same language surface and runtime outcome must hold under both
 # compilers. Warnings from clang live on stderr; compare stdout byte-for-byte.
-for compiler_name in seed fixed; do
-  if [ "$compiler_name" = "seed" ]; then
-    compiler="$SEED"
+for compiler_name in stage0 fixed; do
+  if [ "$compiler_name" = "stage0" ]; then
+    compiler="$STAGE0"
   else
     compiler="$PIN_KORALC"
   fi
@@ -1232,26 +1244,26 @@ for compiler_name in seed fixed; do
   grep -q 'cleanup registered another cleanup action' "$out_dir/cleanup-registration.err"
 done
 
-cmp "$TEST_OUT/seed/basic.out" "$TEST_OUT/fixed/basic.out"
-cmp "$TEST_OUT/seed/basic-list.out" "$TEST_OUT/fixed/basic-list.out"
-cmp "$TEST_OUT/seed/std-testing.out" "$TEST_OUT/fixed/std-testing.out"
-cmp "$TEST_OUT/seed/expected-outcomes.out" "$TEST_OUT/fixed/expected-outcomes.out"
+cmp "$TEST_OUT/stage0/basic.out" "$TEST_OUT/fixed/basic.out"
+cmp "$TEST_OUT/stage0/basic-list.out" "$TEST_OUT/fixed/basic-list.out"
+cmp "$TEST_OUT/stage0/std-testing.out" "$TEST_OUT/fixed/std-testing.out"
+cmp "$TEST_OUT/stage0/expected-outcomes.out" "$TEST_OUT/fixed/expected-outcomes.out"
 echo "std/testing dual-compiler matrix OK"
 
 say "std capability tests: single pass"
-"$SEED" test \
+"$STAGE0" test \
   tests/std-cases/main.koral \
   --std-config std/koral.toml \
   --list \
-  -o "$TEST_OUT/std-capability-seed-list" \
-  > "$TEST_OUT/std-capability-seed.list"
+  -o "$TEST_OUT/std-capability-stage0-list" \
+  > "$TEST_OUT/std-capability-stage0.list"
 "$PIN_KORALC" test \
   tests/std-cases/main.koral \
   --std-config std/koral.toml \
   --list \
   -o "$TEST_OUT/std-capability-fixed-list" \
   > "$TEST_OUT/std-capability-fixed.list"
-cmp "$TEST_OUT/std-capability-seed.list" "$TEST_OUT/std-capability-fixed.list"
+cmp "$TEST_OUT/std-capability-stage0.list" "$TEST_OUT/std-capability-fixed.list"
 STD_TEST_COUNT="$(wc -l < "$TEST_OUT/std-capability-fixed.list" | tr -d '[:space:]')"
 if [ "$STD_TEST_COUNT" -le 0 ]; then
   echo "testing pin failed: std capability suite discovered no tests" >&2

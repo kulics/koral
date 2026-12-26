@@ -272,7 +272,7 @@ sealed trait 作为通用语言能力另行独立交付。
    没留方法族别名（留别名违反公理 7 的「有出有进」）。
 
 3. **两编译器的差分一致性。** 转换矩阵（值域相同/不同 × 目标家族）+ 字面量规则 + 浮点两步，全部要在
-   koralc 与 compiler-reference 逐字一致。矩阵大，是差分 oracle 的高风险面。
+   koralc 与 native stage0 逐字一致。矩阵大，是差分 oracle 的高风险面。
 
 4. **回绕的 C 映射零成本假设。** `Wrapping*` 必须与同名常规类型同宽同 ABI，
    回绕只体现在**代码生成期不发溢出检查**（当前 `+` 会发 `__koral_panic_overflow_add`）。

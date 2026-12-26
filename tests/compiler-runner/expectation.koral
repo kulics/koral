@@ -5,6 +5,33 @@ public let normalize_output(text_input: String): String = {
     return lf.replace_all("\r", with = "\n");
 };
 
+/// Normalize source roots before compatibility diagnostics are compared.
+/// A stage0 package and the current checkout both resolve the same std source
+/// from different absolute roots; that path difference is packaging, not a
+/// semantic diagnostic disagreement.
+public let normalize_compat_output(
+    text_input: String,
+    stage0_root: String,
+    run_root: String,
+): String = {
+    let mutable text = normalize_output(text_input).replace_all("\\", with = "/");
+    let mutable stage0 = stage0_root.replace_all("\\", with = "/");
+    let mutable root = run_root.replace_all("\\", with = "/");
+    if stage0.ends_with("/") then {
+        stage0 = stage0.trim_suffix("/");
+    };
+    if root.ends_with("/") then {
+        root = root.trim_suffix("/");
+    };
+    if not stage0.is_empty() then {
+        text = text.replace_all(stage0 + "/", with = "");
+    };
+    if not root.is_empty() then {
+        text = text.replace_all(root + "/", with = "");
+    };
+    return text;
+};
+
 public let output_lines_trimmed(output: String): List[String] = {
     let mutable lines = List[String].new();
     for line in output.lines() then {

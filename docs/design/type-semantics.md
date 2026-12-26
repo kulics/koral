@@ -113,7 +113,7 @@ Weak/raw pointer/foreign/C function pointer 不在支持集，需各走其领域
 原文出处：`../implementation/developer-guide.md`「Drop Semantics」（已迁出）。
 
 - `Drop` uses `drop(self): Void`.
-- `Drop` lives **only on `type mutable`**. A plain `type` is refused with `Only a 'type mutable' can implement Drop` — enums included: there is no `type mutable` form for them, so an enum can never carry a `Drop`. `foreign` is refused separately with `Foreign type cannot implement Drop` (see `validateDropTargetLayout` in `compiler-reference/Sources/KoralCompiler/Sema/TypeCheckerPasses.swift`). A plain `type`'s cleanup is the synthesized per-field release.
+- `Drop` lives **only on `type mutable`**. A plain `type` is refused with `Only a 'type mutable' can implement Drop` — enums included: there is no `type mutable` form for them, so an enum can never carry a `Drop`. `foreign` is refused separately with `Foreign type cannot implement Drop` (see `validateDropTargetLayout` in `bootstrap/Sources/KoralCompiler/Sema/TypeCheckerPasses.swift`). A plain `type`'s cleanup is the synthesized per-field release.
 - `Drop` is a normal trait requirement with a compiler-reserved finalization context; it is not a user-invoked method.
 - A `type mutable` that implements `Drop` is an ARC-backed object at runtime. The destructor runs exactly once, when the last owning handle dies — the handle count is observable, but only on `type mutable`, whose identity is already semantic. During the destructor the object sits in the destroying window (`strong_count = -2`), so a `retain`/`release` pair cannot resurrect it or re-enter the destructor; see `std/koral_runtime.c`.
 - `Drop` is separate from weak capability; trait objects are gated by object safety rather than an `Object` marker trait.

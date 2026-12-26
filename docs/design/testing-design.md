@@ -36,7 +36,7 @@ sample 的领域逻辑。
 - 错误传播的主形式是 `Result + or return`；
 - `std/testing` 不应隐式进入 root prelude；
 - manifest 声明模块导出，测试文件不应绕过 `using` 与源码归属；
-- Swift seed 与 self-hosted compiler 对测试语法、诊断和运行结果必须一致。
+- native stage0 与 self-hosted compiler 对测试语法、诊断和运行结果必须一致。
 
 ## 目标
 
@@ -103,7 +103,7 @@ let add_positive(t: Test): Result[Void] = {
 测试名来自函数声明名。runner 的显示名由模块名、函数名和子测试名组成，不依赖底层 C
 symbol。
 
-Swift compiler 与 self-hosted compiler 对每条约束使用相同诊断类别和稳定 message
+pinned native stage0 与 self-hosted compiler 对每条约束使用相同诊断类别和稳定 message
 fragment。声明违例在 test 编译中失败；普通 build/check 仍解析语法，但在语义分析前移除
 test 声明。
 
@@ -450,7 +450,7 @@ typed skip 和 continue-reporting 更难收口。
 
 实现完成需同时满足：
 
-- Swift compiler 与 self-hosted compiler 对成功、失败和诊断行为一致；
+- pinned native stage0 与 self-hosted compiler 对成功、失败和诊断行为一致；
 - `koralc test`、`koral test` 与直接样例迁移行为一致；
 - Windows、Linux、macOS 共享同一测试入口与语义；
 - `scripts/verify.sh` 全链通过。

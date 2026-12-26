@@ -1750,9 +1750,8 @@ private let run_resolve_module(options: InvocationOptions): Int = {
 
 // ── build command ─────────────────────────────────────────────────────────────
 
-// Match the Swift driver: explicit override, PATH, then clang beside a
-// resolved Swift toolchain. Returning "clang" after a failed search hides a
-// driver-configuration error until Command.spawn and breaks stripped PATHs.
+// Use an explicit override, PATH, or a known system LLVM location. Returning
+// "clang" after a failed search hides a configuration error until spawn.
 private let find_clang(): Result[String] = {
     when env("KORAL_CLANG") in {
         .Some(configured) then {
@@ -1770,20 +1769,8 @@ private let find_clang(): Result[String] = {
         return Result[String].Ok(path.to_string());
     };
 
-    let clang_name = if host_os().is_windows() then "clang.exe" else "clang";
-    for swift_name in ["swift", "swiftc"] then {
-        let tool = find_program(swift_name) or else {
-            continue;
-        };
-        let resolved = canonical_path(tool) or else tool;
-        let sibling = resolved.dir_name().join(clang_name);
-        if path_exists(sibling) then {
-            return Result[String].Ok(sibling.to_string());
-        };
-    };
-
     let fallbacks = if host_os().is_windows() then ["C:/Program Files/LLVM/bin/clang.exe"]
-    else ["/usr/bin/clang", "/usr/local/bin/clang", "/opt/swift/usr/bin/clang", "/usr/local/swift/usr/bin/clang", "/opt/homebrew/opt/llvm/bin/clang", "/usr/local/opt/llvm/bin/clang"];
+    else ["/usr/bin/clang", "/usr/local/bin/clang", "/opt/homebrew/opt/llvm/bin/clang", "/usr/local/opt/llvm/bin/clang"];
     for candidate in fallbacks then {
         if path_exists(candidate.to_path()) then {
             return Result[String].Ok(candidate);
@@ -1791,7 +1778,7 @@ private let find_clang(): Result[String] = {
     };
 
     return Result[String].Error(
-        "Error: Could not find clang. Set KORAL_CLANG, put clang on PATH, or install the Swift toolchain's clang.",
+        "Error: Could not find clang. Set KORAL_CLANG or put clang on PATH.",
     );
 };
 

@@ -212,7 +212,7 @@ Koral 选前者，并把「不留兜底」写成硬性约束。
 ### C 标识符唯一性
 
 **四个要素缺一不可**：模块路径、private 符号的文件隔离、C 关键字转义、碰撞消解。
-private 符号的文件作用域不得遮蔽同级（`compiler-reference/.../DefId.swift`）。
+private 符号的文件作用域不得遮蔽同级（`bootstrap/.../DefId.swift`）。
 
 ## 替代方案
 
