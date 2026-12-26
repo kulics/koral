@@ -470,6 +470,18 @@ Koral 走值侧学派：式样是字符串不是对象，与 `to_string`/`parse`
    `substring(-1..2)` 等与越上界同族的 `out of bounds` panic。
 3. **容量/分配类负值 panic**：`List.new(capacity = -1)`、`make_bytes(-1)` 等。
 
+### Panic / Result 边界
+
+公开错误面按「调用者可提供的错误」与「实现不变量/契约违规」分流：
+
+- I/O、网络、解析、解码、编码、超时、关闭/重复关闭和资源状态这类可从合法调用中发生的
+  外部或状态错误，公开方法返回 `Result`，不得把可预测状态变成 process panic；
+- 容器下标、取修改位、切片越域属于已有约定（负值及越上界 panic）；
+- 容量、长度等构造参数为负值，属于构造契约 panic；
+- 重复 finalize、重复消费 inner、已 closed 的明确状态是 `Result` API 的可返回错误；
+- unreachable、Reader/Writer 违反 0 <= n <= buffer 之类类型契约、内部 invariant 破坏、
+  同步锁死锁环等仍可 panic，作为实现 bug 或调用方违反已明确契约。
+
 **FFI 边界**：内存原语与 foreign 声明保持 `UInt`（宽度域）；`std` 对外 API 用 `Int`，
 在边界处先校验负值、再受检转换。宽度域的转换（`UInt(WrappingUInt(x))` 惯用法）
 只出现在真正的位模式场景，不出现在计数搬运路径上。

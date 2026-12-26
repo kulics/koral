@@ -182,8 +182,8 @@ next_exponential(self, rate: Float64 = 1.0): Float64
 ##### `sample`
 
 Draw `k` distinct elements in random order (reservoir sampling; Python
-`random.sample` shape). Panics when `k` is negative and returns an
-error when it is larger than the window; `k == 0` yields the empty
+`random.sample` shape). Returns an error when `k` is negative or
+larger than the window; `k == 0` yields the empty
 list. The source is a read-only window (and therefore cannot be
 modified).
 

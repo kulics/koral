@@ -1273,7 +1273,8 @@ unlatch(self): Void
 
 ##### `unlatch_and_wait`
 
-Remove one latch, then block until the gate opens; panics when no latch remains.
+Remove one latch, then block until the gate opens; returns an Error
+when no latch remains.
 
 ```koral
 unlatch_and_wait(self): Result[Void]
