@@ -1119,15 +1119,20 @@ final class MIRFunctionCodeEmitter {
   /// `let mutable` global (static zero-init is a valid fresh state -- owner=0
   /// / recursion=0 is the runtime's idle state, no startup init needed).
   private func emitLockOp(_ lock: MIRLockTarget, acquire: Bool) {
-    let lockFn = acquire ? "__koral_lock_acquire" : "__koral_lock_release"
+    let lockFn: String
     let lockExpr: String
+    let castType: String
     switch lock {
     case .objectLock(let handle):
+      lockFn = acquire ? "__koral_reentrant_lock_acquire" : "__koral_reentrant_lock_release"
+      castType = "__koral_ReentrantLock"
       let name = localName(for: handle)
       let handleType = localByID[handle]?.type ?? .error
       let payloadType = codeGen.managedPayloadTypeName(for: handleType)
       lockExpr = "&((struct \(payloadType)*)\(name).ptr)->__lock"
     case .globalLock(let defId):
+      lockFn = acquire ? "__koral_lock_acquire" : "__koral_lock_release"
+      castType = "__koral_Lock"
       let name: String
       if let symbolType = codeGen.context.getSymbolType(defId),
          let symbolKind = codeGen.context.getSymbolKind(defId) {
@@ -1140,7 +1145,7 @@ final class MIRFunctionCodeEmitter {
       lockExpr = "&__koral_glock_\(name)"
     }
     codeGen.addIndent()
-    codeGen.appendToBuffer("\(lockFn)((struct __koral_Lock*)\(lockExpr));\n")
+    codeGen.appendToBuffer("\(lockFn)((struct \(castType)*)\(lockExpr));\n")
   }
 
   private func emitScopeCleanup(_ scope: MIRScopeID, excluding preservedLocal: MIRLocalID?) {
@@ -2001,7 +2006,7 @@ final class MIRFunctionCodeEmitter {
         // construction path (concurrency-design.md). The lock holds no
         // resources, so destruction needs no action.
         codeGen.addIndent()
-        codeGen.appendToBuffer("__koral_lock_init(&((struct \(payloadType)*)\(expression).ptr)->__lock);\n")
+        codeGen.appendToBuffer("__koral_reentrant_lock_init(&((struct \(payloadType)*)\(expression).ptr)->__lock);\n")
       }
       let payloadExpr = "((struct \(payloadType)*)\(expression).ptr)"
       for ((value, emission), member) in zip(zip(aggregate.fields, fieldEmissions), members) {

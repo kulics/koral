@@ -284,6 +284,9 @@ public class TypeChecker {
   // Store type information for variables and functions
   // Note: internal access for extension methods in TypeCheckerTypeResolution.swift
   var currentScope: UnifiedScope = UnifiedScope()
+  /// Exact binder names in active `locked <object> as name in body` scopes.
+  /// Aliases are deliberately not added.
+  var lockedBinderNames: Set<String> = []
   var currentFunctionSelfType: Type?
   let ast: ASTNode
   // Owner IDENTITY -> MethodName -> MethodSymbol. A method belongs to a type,
@@ -833,6 +836,89 @@ public class TypeChecker {
         return context.isLockedType(current)
       }
     }
+  }
+
+  func lockedSourceRootName(_ expr: ExpressionNode) -> String? {
+    switch expr {
+    case .identifier(let name, _):
+      return name
+    case .memberPath(let base, _, _):
+      return lockedSourceRootName(base)
+    case .addressOfExpression(let inner, _, _),
+         .ptrExpression(let inner, _, _),
+         .derefExpression(let inner, _),
+         .unsafeDerefExpression(let inner, _):
+      return lockedSourceRootName(inner)
+    default:
+      return nil
+    }
+  }
+
+  func lockedTypedRootName(_ expr: TypedExpressionNode) -> String? {
+    switch expr {
+    case .variable(let symbol):
+      return context.getName(symbol.defId)
+    case .memberPath(let base, _):
+      return lockedTypedRootName(base)
+    case .referenceExpression(let inner, _),
+         .ptrExpression(let inner, _),
+         .derefExpression(let inner, _),
+         .unsafeDerefExpression(let inner, _):
+      return lockedTypedRootName(inner)
+    default:
+      return nil
+    }
+  }
+
+  func lockedFieldIsMutable(_ ownerType: Type, fieldName: String) -> Bool {
+    var owner = ownerType
+    while true {
+      switch owner {
+      case .reference(let inner), .mutableReference(let inner),
+           .borrowedReference(let inner), .mutableBorrowedReference(let inner),
+           .weakReference(let inner), .mutableWeakReference(let inner),
+           .pointer(let inner), .mutablePointer(let inner):
+        owner = inner
+      default:
+        break
+      }
+      if case .structure(let defId) = owner {
+        break
+      }
+      if case .genericStruct(let defId, _) = owner {
+        break
+      }
+      break
+    }
+    switch owner {
+    case .structure(let defId):
+      return context.getStructMembers(defId)?.first(where: { $0.name == fieldName })?.mutable ?? false
+    case .genericStruct(let templateDefId, _):
+      return context.getStructMembers(templateDefId)?.first(where: { $0.name == fieldName })?.mutable ?? false
+    default:
+      return false
+    }
+  }
+
+  func reportLockedMutableFieldAccess(
+    ownerType: Type,
+    fieldName: String,
+    rootName: String?,
+    span: SourceSpan
+  ) throws {
+    if !lockedFieldIsMutable(ownerType, fieldName: fieldName) {
+      return
+    }
+    if !lockProbeOwnerIsLocked(ownerType) {
+      return
+    }
+    if let rootName, lockedBinderNames.contains(rootName) {
+      return
+    }
+    try handleError(SemanticError(
+      .generic("Mutable field '\(fieldName)' of a 'sendable mutable' object can only be accessed by its 'locked ... as name in ...' binder"),
+      span: span
+    ))
   }
 
   /// `&x.f` would bypass the object lock (concurrency-design.md): taking the

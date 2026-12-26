@@ -123,6 +123,7 @@ public enum Token: CustomStringConvertible {
   case bang // "!" symbol
   case deferKeyword // 'defer' keyword
   case unsafeKeyword // 'unsafe' keyword
+  case lockedKeyword // 'locked' keyword
   case whereKeyword // 'where' keyword
 
 
@@ -201,6 +202,8 @@ public enum Token: CustomStringConvertible {
     case (.deferKeyword, .deferKeyword):
       return true
     case (.unsafeKeyword, .unsafeKeyword):
+      return true
+    case (.lockedKeyword, .lockedKeyword):
       return true
     case (.whereKeyword, .whereKeyword):
       return true
@@ -403,6 +406,8 @@ public enum Token: CustomStringConvertible {
       return "defer"
     case .unsafeKeyword:
       return "unsafe"
+    case .lockedKeyword:
+      return "locked"
     case .sendableKeyword:
       return "sendable"
     case .whereKeyword:
@@ -1687,6 +1692,7 @@ public class Lexer {
       // raw is no longer a keyword; use '!' for raw pointers
       case "defer": .deferKeyword
       case "unsafe": .unsafeKeyword
+      case "locked": .lockedKeyword
       case "where": .whereKeyword
       default: .identifier(id)
       }

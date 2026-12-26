@@ -90,7 +90,7 @@ extension CodeGen {
         // (first field, offset 0); codegen emits `&payload->__lock`.
         // Destruction needs no action (the lock holds no resources).
         addIndent()
-        appendToBuffer("struct __koral_Lock __lock;\n")
+        appendToBuffer("struct __koral_ReentrantLock __lock;\n")
       }
       for param in parameters {
         addIndent()

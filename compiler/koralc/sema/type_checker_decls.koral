@@ -215,6 +215,20 @@ let drop_self_escape_span_in(e: Expr, in_lambda: Bool): Option[SourceSpan] = {
         .FlowReceiver(_) then Option[SourceSpan].None(),
         .FlowChainExpr(chain, _) then drop_self_escape_span_in(chain, in_lambda),
         .FlowBindExpr(_, body, _) then drop_self_escape_span_in(body, in_lambda),
+        .LockedExpr(subject, _, body, _) then {
+            let is_self_receiver = when subject in {
+                .Identifier(name, _) then name == "self",
+                _ then false,
+            };
+            if is_self_receiver then {
+                return drop_self_escape_span_in(body, in_lambda);
+            };
+            let subject_escape = drop_self_escape_span_in(subject, in_lambda);
+            return when subject_escape in {
+                .Some(span) then Option[SourceSpan].Some(span),
+                .None() then drop_self_escape_span_in(body, in_lambda),
+            };
+        },
         // Literals, the empty literal and generic instantiations carry no
         // expression that could name `self`.
         .IntegerLiteral(...) or .FloatLiteral(...) or .StringLiteral(...) or .RuneLiteral(...) or .BoolLiteral(...) or .NullLiteral(_) or .EmptyLiteral(_) or .GenericInstantiation(_, _, _) then Option[SourceSpan].None(

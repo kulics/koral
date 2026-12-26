@@ -579,14 +579,16 @@ let lazy_reentrant_initialization_panics(t: Test): Result[Void] = {
 let sendable_field_access_and_pattern_reads_are_synchronized(t: Test): Result[Void] = {
     let _ = t;
     let holder = ShapeHolder(Shape.Circle(7), Shape.Rect(1));
-    when holder.first in {
-        .Circle(radius) then #expect(radius == 7) or return,
-        .Rect(_) then #expect(false) or return,
-    };
-    #expect(holder.first is .Circle(_)) or return;
-    when holder.second in {
-        .Circle(_) then #expect(false) or return,
-        .Rect(width) then #expect(width == 1) or return,
+    locked holder as holder_name in {
+        when holder_name.first in {
+            .Circle(radius) then #expect(radius == 7) or return,
+            .Rect(_) then #expect(false) or return,
+        };
+        #expect(holder_name.first is .Circle(_)) or return;
+        when holder_name.second in {
+            .Circle(_) then #expect(false) or return,
+            .Rect(width) then #expect(width == 1) or return,
+        };
     };
 
     let counter = StressCounter(0);
@@ -598,7 +600,9 @@ let sendable_field_access_and_pattern_reads_are_synchronized(t: Test): Result[Vo
                 () => {
                     for i in 0..<50000 then {
                         let _ = i;
-                        counter.hits = counter.hits + 1;
+                        locked counter as counter_name in {
+                            counter_name.hits = counter_name.hits + 1;
+                        };
                     };
                 },
             ),
@@ -607,7 +611,8 @@ let sendable_field_access_and_pattern_reads_are_synchronized(t: Test): Result[Vo
     for writer in writers then {
         #expect(writer.wait().is_ok()) or return;
     };
-    #expect(counter.hits >= 1 and counter.hits <= 400000) or return;
+    let hits = locked counter as counter_name in { counter_name.hits };
+    #expect(hits >= 1 and hits <= 400000) or return;
     return pass();
 };
 

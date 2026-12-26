@@ -697,6 +697,19 @@ given Printer {
             self.write_space();
             self.print_expr(block);
         },
+        .LockedBlock(locked_kw, subject, as_kw, name, in_kw, body) then {
+            self.write_token(locked_kw);
+            self.write_space();
+            self.print_expr(subject);
+            self.write_space();
+            self.write_token(as_kw);
+            self.write_space();
+            self.write_token(name);
+            self.write_space();
+            self.write_token(in_kw);
+            self.write_space();
+            self.print_expr(body);
+        },
         .If(kw, cond, then_kw, then_body, else_kw, else_body) then self.print_if(
             kw,
             cond,
@@ -1184,7 +1197,7 @@ given Printer {
         self.write_token(then_kw);
 
         let then_is_block = when then_body in {
-            .Block(_, _, _, _, _) or .UnsafeBlock(_, _) then true,
+            .Block(_, _, _, _, _) or .UnsafeBlock(_, _) or .LockedBlock(_, _, _, _, _, _) then true,
             _ then false,
         };
 
@@ -1206,7 +1219,7 @@ given Printer {
             if else_kw is .Some(ek) then {
                 if else_body is .Some(eb) then {
                     let else_is_block_like = when eb in {
-                        .Block(_, _, _, _, _) or .When(_, _, _, _, _, _) or .UnsafeBlock(_, _) then true,
+                        .Block(_, _, _, _, _) or .When(_, _, _, _, _, _) or .UnsafeBlock(_, _) or .LockedBlock(_, _, _, _, _, _) then true,
                         _ then false,
                     };
                     let eb_expr = eb;
@@ -1809,7 +1822,7 @@ given Printer {
                 self.print_block_multiline(lb, items, tail_expr, tail_comments, rb);
                 return;
             },
-            .When(_, _, _, _, _, _) or .If(_, _, _, _, _, _) or .UnsafeBlock(_, _) then {
+            .When(_, _, _, _, _, _) or .If(_, _, _, _, _, _) or .UnsafeBlock(_, _) or .LockedBlock(_, _, _, _, _, _) then {
                 self.write_space();
                 self.print_expr(body);
                 return;
@@ -2616,6 +2629,9 @@ given Printer {
         .Paren(_, inner, _) then 2 + self.estimate_expr_length(inner),
         .Block(_, _, _, _, _) then 10,
         .UnsafeBlock(kw, _) then kw.to_string().count() + 1 + 10,
+        .LockedBlock(_, subject, _, name, _, body) then
+            7 + self.estimate_expr_length(subject) + name.to_string().count()
+                + self.estimate_expr_length(body),
         .FieldAccess(base, _, field) then self.estimate_expr_length(base) + 1 + field.to_string(
         ).count(),
         .Call(callee, _, args, _) then {
@@ -3492,6 +3508,10 @@ private let validate_expr_usage(expr: CstExpr, statement_context: Bool): Result[
         return validate_optional_expr_usage(tail_expr, false);
     },
     .UnsafeBlock(_, block) then validate_expr_usage(block, statement_context),
+    .LockedBlock(_, subject, _, _, _, body) then {
+        validate_expr_usage(subject, false) or return;
+        return validate_expr_usage(body, statement_context);
+    },
     .If(_, cond, _, then_body, _, else_body) then {
         validate_expr_usage(cond, false) or return;
         validate_expr_usage(then_body, statement_context) or return;

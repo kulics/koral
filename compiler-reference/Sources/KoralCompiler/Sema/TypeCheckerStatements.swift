@@ -66,6 +66,7 @@ extension TypeChecker {
          .flowReceiver,
          .flowChainExpression,
          .flowBindExpression,
+         .lockedExpression,
          .unsafeExpression:
       return false
     case .castExpression(_, let inner, _),
@@ -112,6 +113,7 @@ extension TypeChecker {
          .ifPatternExpression,
          .whenExpression,
          .lambdaExpression,
+         .lockedExpression,
          .traitObjectConversion:
       return true
      case .methodReference(let base, _, _, _, _),

@@ -99,7 +99,7 @@ given TypeChecker {
         let _ = self;
         return when expr in {
             .Identifier(_, _) or .IntegerLiteral(...) or .FloatLiteral(...) or .StringLiteral(...) or .RuneLiteral(...) or .BoolLiteral(...) or .NullLiteral(_) or .EmptyLiteral(_) or .GenericInstantiation(_, _, _) or .TypeRef(_, _) then true,
-            .WeakrefExpr(_, _) or .InterpolatedString(_, _) or .CollectionLiteral(_, _) or .DictLiteral(_, _) or .LambdaExpr(_, _, _, _) or .Call(_, _, _) or .GenericMethodCall(_, _, _, _, _) or .QualifiedMethodCall(_, _, _, _, _) or .QualifiedGenericMethodCall(_, _, _, _, _, _) or .StaticMethodCall(_, _, _, _, _) or .TypeRefStaticMethodCall(_, _, _, _, _) or .Block(...) or .IfExpr(_, _, _, _) or .WhileExpr(_, _, _) or .ForExpr(_, _, _, _, _) or .WhenExpr(_, _, _) or .ImplicitMemberExpr(_, _, _) or .OrElseExpr(_, _, _) or .AndThenExpr(_, _, _) or .OrReturnExpr(_, _) or .FlowReceiver(_) or .FlowChainExpr(_, _) or .FlowBindExpr(_, _, _) or .UnsafeExpr(_, _) then false,
+            .WeakrefExpr(_, _) or .InterpolatedString(_, _) or .CollectionLiteral(_, _) or .DictLiteral(_, _) or .LambdaExpr(_, _, _, _) or .Call(_, _, _) or .GenericMethodCall(_, _, _, _, _) or .QualifiedMethodCall(_, _, _, _, _) or .QualifiedGenericMethodCall(_, _, _, _, _, _) or .StaticMethodCall(_, _, _, _, _) or .TypeRefStaticMethodCall(_, _, _, _, _) or .Block(...) or .IfExpr(_, _, _, _) or .WhileExpr(_, _, _) or .ForExpr(_, _, _, _, _) or .WhenExpr(_, _, _) or .LockedExpr(_, _, _, _) or .ImplicitMemberExpr(_, _, _) or .OrElseExpr(_, _, _) or .AndThenExpr(_, _, _) or .OrReturnExpr(_, _) or .FlowReceiver(_) or .FlowChainExpr(_, _) or .FlowBindExpr(_, _, _) or .UnsafeExpr(_, _) then false,
             .CastExpr(_, inner, _) then self.source_expr_is_obviously_pure_statement(
                 inner,
             ),
@@ -153,7 +153,7 @@ given TypeChecker {
 
     typed_expr_has_observable_statement_effect(self, expr: TypedExpr): Bool = {
         let direct_effect = when expr.expr_kind in {
-            .Call(_, _) or .GenericCall(_, _, _) or .IntrinsicCall(_) or .Block(_, _) or .IfExpr(_, _, _) or .WhenExpr(_, _) or .LambdaExpr(_, _, _) or .StaticMethodCall(_, _, _, _, _, _) or .TraitMethodCall(_, _, _, _, _) or .TraitObjectConversion(_, _, _) then true,
+            .Call(_, _) or .GenericCall(_, _, _) or .IntrinsicCall(_) or .Block(_, _) or .IfExpr(_, _, _) or .WhenExpr(_, _) or .LambdaExpr(_, _, _) or .LockedExpr(_, _, _, _) or .StaticMethodCall(_, _, _, _, _, _) or .TraitMethodCall(_, _, _, _, _) or .TraitObjectConversion(_, _, _) then true,
             _ then false,
         };
         if direct_effect then {
@@ -1753,6 +1753,7 @@ given TypeChecker {
                 // The same goes for a target the temporary gate already
                 // reported (it recovers as an Unknown-typed block).
                 if not self.assignment_target_has_unresolved_member(typed_target) and not (typed_target.expr_type is .Unknown()) then {
+                    self.report_locked_mutable_field_access_typed(typed_target, span);
                     when typed_target.expr_kind in {
                         .MemberPath(_, _) then {
                             when self.first_immutable_field_in_assignment_target(
@@ -2276,6 +2277,7 @@ given TypeChecker {
     require_fixed_array_base_writable(self, base_expr: Expr, scope: Scope): TypedExpr = {
         let typed_base = self.check_assignment_target_expr_ref(base_expr, scope);
         if not self.assignment_target_has_unresolved_member(typed_base) and not (typed_base.expr_type is .Unknown()) then {
+            self.report_locked_mutable_field_access_typed(typed_base, expr_span(base_expr));
             when self.first_immutable_field_in_assignment_target(typed_base) in {
                 .Some(field_hit) then {
                     self.push_diagnostic(

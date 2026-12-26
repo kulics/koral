@@ -2598,6 +2598,52 @@ extension TypeChecker {
       defer { unsafeContextDepth -= 1 }
       return try inferTypedExpression(block, expectedType: expectedType, usage: usage)
 
+    case .lockedExpression(let subject, let name, let body, let span):
+      let typedSubject = try inferTypedExpression(subject, expectedType: nil, usage: .value)
+      guard context.isLockedType(typedSubject.type) else {
+        try handleError(SemanticError(
+          .generic("locked expression subject must be a 'sendable mutable' object"),
+          span: subject.span
+        ))
+        let fallbackSymbol = makeLocalSymbol(
+          name: name,
+          type: typedSubject.type,
+          kind: .variable(.Value)
+        )
+        return .lockedExpression(
+          subject: typedSubject,
+          identifier: fallbackSymbol,
+          body: .blockExpression(
+            statements: [],
+            tailExpression: nil,
+            type: .void
+          ),
+          type: .void
+        )
+      }
+      let binder = makeLocalSymbol(
+        name: name,
+        type: typedSubject.type,
+        kind: .variable(.Value)
+      )
+      let wasBound = lockedBinderNames.contains(name)
+      lockedBinderNames.insert(name)
+      defer {
+        if !wasBound {
+          lockedBinderNames.remove(name)
+        }
+      }
+      let typedBody: TypedExpressionNode = try withNewScope {
+        try currentScope.defineLocal(name, defId: binder.defId, span: span)
+        return try inferTypedExpression(body, expectedType: expectedType, usage: usage)
+      }
+      return .lockedExpression(
+        subject: typedSubject,
+        identifier: binder,
+        body: typedBody,
+        type: typedBody.type
+      )
+
     case .blockExpression(let statements, let tailExpression, _):
       currentBlockExpressionDepth += 1
       defer { currentBlockExpressionDepth -= 1 }
@@ -7805,6 +7851,14 @@ extension TypeChecker {
           }
           let sym = makeLocalSymbol(
             name: mem.name, type: mem.type, kind: .variable(mem.mutable ? .MutableValue : .Value))
+          if mem.mutable {
+            try reportLockedMutableFieldAccess(
+              ownerType: typeToLookup,
+              fieldName: mem.name,
+              rootName: lockedSourceRootName(baseExpr),
+              span: currentSpan
+            )
+          }
           typedPath.append(sym)
           currentType = mem.type
           foundMember = true
@@ -7853,6 +7907,14 @@ extension TypeChecker {
             let sym = makeLocalSymbol(
               name: param.name, type: memberType,
               kind: .variable(param.mutable ? .MutableValue : .Value))
+            if param.mutable {
+              try reportLockedMutableFieldAccess(
+                ownerType: typeToLookup,
+                fieldName: param.name,
+                rootName: lockedSourceRootName(baseExpr),
+                span: currentSpan
+              )
+            }
             typedPath.append(sym)
             currentType = memberType
             foundMember = true
@@ -10510,6 +10572,7 @@ extension TypeChecker {
       }
 
       var valueMutationAllowed = baseAllowsValueMutation(typedBase) || baseIsMutableNominal
+      let lockedRootName = lockedTypedRootName(typedBase)
 
       // Now resolve path members on typedBase.
       var currentType = typedBase.type
@@ -10597,6 +10660,14 @@ extension TypeChecker {
           if isLastMember && member.mutable && !currentAllowsMutation {
             throw SemanticError.assignToImmutable(memberName)
           }
+          if member.mutable {
+            try reportLockedMutableFieldAccess(
+              ownerType: typeToLookup,
+              fieldName: memberName,
+              rootName: lockedRootName,
+              span: expr.span
+            )
+          }
 
           resolvedPath.append(
             makeLocalSymbol(
@@ -10664,6 +10735,14 @@ extension TypeChecker {
           }
           if isLastMember && param.mutable && !currentAllowsMutation {
             throw SemanticError.assignToImmutable(memberName)
+          }
+          if param.mutable {
+            try reportLockedMutableFieldAccess(
+              ownerType: typeToLookup,
+              fieldName: memberName,
+              rootName: lockedRootName,
+              span: expr.span
+            )
           }
           
           resolvedPath.append(

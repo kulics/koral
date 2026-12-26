@@ -13,7 +13,9 @@ let mutable add_calls: Int = 0;
 given Num: Add[Int] {
     add(self, other: Int): Num = {
         add_calls = add_calls + 1;
-        return Num(self.v + other);
+        return locked self as name in {
+            Num(name.v + other)
+        };
     };
 };
 
@@ -28,10 +30,15 @@ type sendable mutable Holder(mutable n: Num);
 let main(): Void = {
     let n = Num(1);
     let r = bump[Num](n, 2);
-    assert(r.v == 3, "generic bump routes through Add");
+    let rv = locked r as name in { name.v };
+    assert(rv == 3, "generic bump routes through Add");
     let h = Holder(Num(10));
-    h.n += 5;
-    assert(h.n.v == 15, "field compound routes through Add");
+    locked h as h_name in {
+        h_name.n += 5;
+    };
+    let hn = locked h as h_name in { h_name.n };
+    let hnv = locked hn as n_name in { n_name.v };
+    assert(hnv == 15, "field compound routes through Add");
     assert(add_calls == 2, "both compounds routed through Add");
     println("add_calls=2");
     println("op_assign_ok");

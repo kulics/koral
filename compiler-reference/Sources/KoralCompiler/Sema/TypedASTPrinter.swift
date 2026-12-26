@@ -670,6 +670,18 @@ public func printTypedAST(_ node: TypedProgram) {
           printTypedExpression(body)
         }
       }
+    case .lockedExpression(let subject, let identifier, let body, let type):
+      print("\(indent)LockedExpression: \(symbolLabel(identifier)): \(type)")
+      withIndent {
+        print("\(indent)Subject:")
+        withIndent {
+          printTypedExpression(subject)
+        }
+        print("\(indent)Body:")
+        withIndent {
+          printTypedExpression(body)
+        }
+      }
     }
   }
 

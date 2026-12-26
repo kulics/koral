@@ -1403,8 +1403,7 @@ given MIRFunctionCodeEmitter {
     /// `GlobalLock(def_id)`：`let mutable` 全局量的每变量静态锁（静态零初始化，
     /// owner=0 / recursion=0 就是 runtime 的空闲态，无需启动期 init）。
     emit_lock_op(self, lock: MIRLockTarget, acquire: Bool): Void = {
-        let lock_fn = if acquire then "__koral_lock_acquire" else "__koral_lock_release";
-        let lock_expr = when lock in {
+        let lock_expr_and_fn = when lock in {
             .ObjectLock(handle) then {
                 let name = self.local_name(handle);
                 let handle_type = when self.local_type_by_id.get(handle.raw_value) in {
@@ -1412,7 +1411,10 @@ given MIRFunctionCodeEmitter {
                     .None() then Type.Unknown(),
                 };
                 let payload_type = self.codegen.managed_payload_type_name(handle_type);
-                "&((struct \(payload_type)*)\(name).ptr)->__lock"
+                Pair[String,String](
+                    "&((struct \(payload_type)*)\(name).ptr)->__lock",
+                    if acquire then "__koral_reentrant_lock_acquire" else "__koral_reentrant_lock_release",
+                )
             },
             .GlobalLock(def_id) then {
                 let name = when self.codegen.context.get_symbol(def_id) in {
@@ -1423,12 +1425,21 @@ given MIRFunctionCodeEmitter {
                         self.context_name(def_id),
                     ),
                 };
-                "&__koral_glock_\(name)"
+                Pair[String,String](
+                    "&__koral_glock_\(name)",
+                    if acquire then "__koral_lock_acquire" else "__koral_lock_release",
+                )
             },
+        };
+        let lock_expr = lock_expr_and_fn.first;
+        let lock_fn = lock_expr_and_fn.second;
+        let cast_type = when lock in {
+            .ObjectLock(_) then "__koral_ReentrantLock",
+            .GlobalLock(_) then "__koral_Lock",
         };
         self.codegen.add_indent();
         self.codegen.buffer.push_string(
-            "\(lock_fn)((struct __koral_Lock*)\(lock_expr));\n",
+            "\(lock_fn)((struct \(cast_type)*)\(lock_expr));\n",
         );
     };
 
@@ -2850,7 +2861,7 @@ given MIRFunctionCodeEmitter {
                         // 析构无需动作。
                         self.codegen.add_indent();
                         self.codegen.buffer.push_string(
-                            "__koral_lock_init(&((struct \(payload_type)*)\(expression).ptr)->__lock);\n",
+                            "__koral_reentrant_lock_init(&((struct \(payload_type)*)\(expression).ptr)->__lock);\n",
                         );
                     };
                     let payload_expr = "((struct \(payload_type)*)\(expression).ptr)";

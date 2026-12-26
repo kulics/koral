@@ -393,6 +393,12 @@ public func printAST(_ node: ASTNode) {
       withIndent {
         printExpression(block)
       }
+    case .lockedExpression(let subject, let name, let body, _):
+      print("\(indent)LockedExpression: \(name)")
+      withIndent {
+        printExpression(subject)
+        printExpression(body)
+      }
     case .arithmeticExpression(let left, let op, let right, _):
       print("\(indent)ArithmeticExpression:")
       withIndent {

@@ -1445,6 +1445,66 @@ void __koral_lock_release(struct __koral_Lock* lock) {
     atomic_store_explicit(&lock->held, 0, memory_order_release);
 }
 
+void __koral_reentrant_lock_init(struct __koral_ReentrantLock* lock) {
+    atomic_store_explicit(&lock->held, 0, memory_order_relaxed);
+    lock->owner = 0;
+    lock->depth = 0;
+}
+
+void __koral_reentrant_lock_acquire(struct __koral_ReentrantLock* lock) {
+    uint64_t tid = __koral_thread_current_id();
+    if (atomic_load_explicit(&lock->held, memory_order_acquire) == 1 &&
+        lock->owner == tid) {
+        lock->depth++;
+        return;
+    }
+    for (;;) {
+        uint32_t expected = 0;
+        if (atomic_compare_exchange_weak_explicit(&lock->held, &expected, 1,
+                memory_order_acquire, memory_order_relaxed)) {
+            lock->owner = tid;
+            lock->depth = 1;
+            return;
+        }
+        for (int spin = 0; spin < 64; spin++) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+            __asm__ volatile("yield" ::: "memory");
+#else
+            __asm__ volatile("pause" ::: "memory");
+#endif
+            if (atomic_load_explicit(&lock->held, memory_order_acquire) == 1 &&
+                lock->owner == tid) {
+                lock->depth++;
+                return;
+            }
+            expected = 0;
+            if (atomic_compare_exchange_weak_explicit(&lock->held, &expected, 1,
+                    memory_order_acquire, memory_order_relaxed)) {
+                lock->owner = tid;
+                lock->depth = 1;
+                return;
+            }
+        }
+        __koral_thread_yield();
+    }
+}
+
+void __koral_reentrant_lock_release(struct __koral_ReentrantLock* lock) {
+    uint64_t tid = __koral_thread_current_id();
+    if (atomic_load_explicit(&lock->held, memory_order_acquire) != 1 ||
+        lock->owner != tid ||
+        lock->depth == 0) {
+        return;
+    }
+    if (lock->depth > 1) {
+        lock->depth--;
+        return;
+    }
+    lock->owner = 0;
+    lock->depth = 0;
+    atomic_store_explicit(&lock->held, 0, memory_order_release);
+}
+
 // Koral-FFI face for std/sync's SpinLock (issue 8): same lock, int32*-shaped
 // prototype so it matches the generated foreign decl.
 void __koral_spin_init(int32_t* lock) {

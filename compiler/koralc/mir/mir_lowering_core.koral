@@ -107,6 +107,13 @@ given MIRFunctionBuilder {
                 tail_expression,
                 expression.expr_type,
             ),
+            .LockedExpr(subject, name, symbol, body) then self.lower_locked_expression(
+                subject,
+                name,
+                symbol,
+                body,
+                expression.expr_type,
+            ),
             .IfExpr(condition, then_branch, else_branch) then self.lower_if_expression(
                 condition,
                 then_branch,
@@ -783,6 +790,21 @@ given MIRFunctionBuilder {
             self.emit_deferred_exprs(scope);
             if self.current_block_is_terminated() then {
                 return;
+            };
+            when self.explicit_lock_target_by_scope.get(scope.raw_value) in {
+                .Some(lock) then {
+                    self.append_statement(MIRStatement.Unlock(lock));
+                    let _ = self.explicit_lock_target_by_scope.remove(scope.raw_value);
+                    when self.explicit_lock_deferred_drops_by_scope.remove(scope.raw_value) in {
+                        .Some(old_locals) then {
+                            for old_local in old_locals then {
+                                self.append_statement(MIRStatement.Drop(MIRPlace.Local(old_local)));
+                            };
+                        },
+                        .None() then {},
+                    };
+                },
+                .None() then {},
             };
             self.append_statement(MIRStatement.ScopeExit(scope));
             depth -= 1;

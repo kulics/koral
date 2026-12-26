@@ -819,6 +819,16 @@ extension Monomorphizer {
                 body: substituteTypesInExpression(body, substitution: substitution),
                 type: substituteType(type, substitution: substitution)
             )
+        case .lockedExpression(let subject, let identifier, let body, let type):
+            return .lockedExpression(
+                subject: substituteTypesInExpression(subject, substitution: substitution),
+                identifier: copySymbolPreservingDefId(
+                    identifier,
+                    newType: substituteType(identifier.type, substitution: substitution)
+                ),
+                body: substituteTypesInExpression(body, substitution: substitution),
+                type: substituteType(type, substitution: substitution)
+            )
         }
     }
     

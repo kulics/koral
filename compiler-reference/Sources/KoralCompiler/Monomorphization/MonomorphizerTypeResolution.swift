@@ -1676,6 +1676,16 @@ extension Monomorphizer {
                 body: resolveTypesInExpression(body),
                 type: resolveParameterizedType(type)
             )
+        case .lockedExpression(let subject, let identifier, let body, let type):
+            return .lockedExpression(
+                subject: resolveTypesInExpression(subject),
+                identifier: copySymbolPreservingDefId(
+                    identifier,
+                    newType: resolveParameterizedType(identifier.type)
+                ),
+                body: resolveTypesInExpression(body),
+                type: resolveParameterizedType(type)
+            )
         }
     }
 }

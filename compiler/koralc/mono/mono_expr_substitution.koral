@@ -83,6 +83,7 @@ private let substitution_debug_expr_kind(kind: TypedExprKind): String = {
         .Block(statements, _) then "Block(stmts=\(statements.count().to_string()))",
         .WhenExpr(_, arms) then "WhenExpr(arms=\(arms.count().to_string()))",
         .LambdaExpr(params, _, _) then "LambdaExpr(params=\(params.count().to_string()))",
+        .LockedExpr(_, name, _, _) then "LockedExpr(name=\(name))",
         .MemberPath(_, path) then "MemberPath(path=\(path.count().to_string()))",
         .RefExpr(_) then "RefExpr",
         .PtrExpr(_) then "PtrExpr",
@@ -170,6 +171,10 @@ private let recover_unknown_expr_type(
                 false,
             )
         },
+        .LockedExpr(_, _, _, body) then resolve_parameterized_type(
+            mono,
+            body.expr_type,
+        ),
         .StaticMethodCall(_, _, method, _, _, _) then recover_method_return_type(
             mono,
             method,
@@ -2074,6 +2079,12 @@ private let substitute_expr_kind(
             let new_return = mono.substitute_type_impl(return_type, substitution);
             let new_body = substitute_types_in_expression(mono, body, substitution);
             TypedExprKind.LambdaExpr(new_params, new_return, new_body)
+        },
+        .LockedExpr(subject, name, symbol, body) then {
+            let new_subject = substitute_types_in_expression(mono, subject, substitution);
+            let new_symbol = substitute_symbol(mono, symbol, substitution);
+            let new_body = substitute_types_in_expression(mono, body, substitution);
+            TypedExprKind.LockedExpr(new_subject, name, new_symbol, new_body)
         },
         // StaticMethodCall: substitute all args.
         .StaticMethodCall(receiver_type, method_name, method, type_args, method_type_args, args) then {

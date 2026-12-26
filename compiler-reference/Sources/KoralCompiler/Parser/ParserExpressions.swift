@@ -1524,6 +1524,8 @@ extension Parser {
       // `unsafe { … }` is a primary (like koralc's dispatch): postfix
       // suffixes continue on it (`unsafe { p }.x`).
       return try parseUnsafeExpression()
+    case .lockedKeyword:
+      return try parseLockedExpression()
     case .leftParen:
       // Could be: parenthesized expression (expr) or lambda expression (params) -> body
       return try parseParenOrLambda()
@@ -2034,6 +2036,48 @@ extension Parser {
     }
     let block = try blockExpression()
     return .unsafeExpression(block: block, span: SourceSpan(start: startSpan.start, end: block.span.end))
+  }
+
+  /// `locked <subject> as <name> in <body>`: acquire the subject's reentrant
+  /// object lock for the complete body.
+  private func parseLockedExpression() throws -> ExpressionNode {
+    let startSpan = currentSpan
+    try match(.lockedKeyword)
+    let subject = try parsePostfixExpression()
+    guard currentToken === .asKeyword else {
+      throw ParserError.rejectedConstruct(
+        span: currentSpan,
+        message: "Expected 'as' in locked expression"
+      )
+    }
+    try match(.asKeyword)
+    guard case .identifier(let name) = currentToken else {
+      throw ParserError.expectedIdentifier(
+        span: currentSpan,
+        got: currentToken.description,
+        context: "locked binder name"
+      )
+    }
+    try match(.identifier(name))
+    guard currentToken === .inKeyword else {
+      throw ParserError.rejectedConstruct(
+        span: currentSpan,
+        message: "Expected 'in' in locked expression"
+      )
+    }
+    try match(.inKeyword)
+    let body: ExpressionNode
+    if currentToken === .leftBrace {
+      body = try blockExpression()
+    } else {
+      body = try expression()
+    }
+    return .lockedExpression(
+      subject: subject,
+      name: name,
+      body: body,
+      span: SourceSpan(start: startSpan.start, end: body.span.end)
+    )
   }
 
   /// Parse block expression

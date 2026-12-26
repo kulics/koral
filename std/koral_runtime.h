@@ -186,9 +186,20 @@ struct __koral_Lock {
     uint32_t reserved;
 };
 
+// Reentrant object lock used by the explicit `locked ... as name in ...`
+// expression. It records the virtual-thread entity plus recursion depth.
+struct __koral_ReentrantLock {
+    _Atomic uint32_t held;
+    uint64_t owner;
+    uint32_t depth;
+};
+
 void __koral_lock_init(struct __koral_Lock* lock);
 void __koral_lock_acquire(struct __koral_Lock* lock);
 void __koral_lock_release(struct __koral_Lock* lock);
+void __koral_reentrant_lock_init(struct __koral_ReentrantLock* lock);
+void __koral_reentrant_lock_acquire(struct __koral_ReentrantLock* lock);
+void __koral_reentrant_lock_release(struct __koral_ReentrantLock* lock);
 // std/sync's SpinLock face (issue 8): the same lock behind a Koral-FFI
 // signature -- a `struct __koral_Lock*` prototype would conflict with the
 // generated `(*Int32) -> Void` decl in the case's translation unit.

@@ -65,6 +65,12 @@ type mutable MIRFunctionBuilder(
     // locals (a container's `source` field) are stable and keep the deferred
     // read the borrowed-parameter convention relies on.
     mutable call_derived_pointer_locals: Set[Int],
+    // Explicit `locked <object> as name in body` scopes. Scope exit unlocks
+    // the object target, so return/break/continue paths cannot leak the lock.
+    mutable explicit_lock_target_by_scope: Dict[Int, MIRLockTarget],
+    // Old values exchanged inside an explicit lock body. They are destructed
+    // only after the paired Unlock, never while user code can run under lock.
+    mutable explicit_lock_deferred_drops_by_scope: Dict[Int, List[MIRLocalID]],
     // 在飞的对象锁临界区（Lock 已发、Unlock 未发）。早退（return / break /
     // continue）走出临界区时必须补释放，否则锁永远被持有、其他线程死锁
     // （concurrency-design.md §对象锁语义）。loop_depth 记获取时的循环深度：
@@ -116,6 +122,8 @@ given MIRFunctionBuilder {
             Dict[Int, MIRTemporaryValueSourceLocation].new(),
             Set[Int].new(),
             Set[Int].new(),
+            Dict[Int, MIRLockTarget].new(),
+            Dict[Int, List[MIRLocalID]].new(),
             DiagnosticCollector.new(),
         );
     };

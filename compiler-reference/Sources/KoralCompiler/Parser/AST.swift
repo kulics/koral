@@ -752,6 +752,14 @@ public indirect enum ExpressionNode {
   /// checking (it just wraps a block and returns the typed block), so MIR /
   /// codegen never see it and the ABI is unchanged.
   case unsafeExpression(block: ExpressionNode, span: SourceSpan)
+  /// `locked <subject> as <name> in <body>`: a reentrant object-lock scope.
+  /// Only the exact binder name may access mutable fields inside the body.
+  case lockedExpression(
+    subject: ExpressionNode,
+    name: String,
+    body: ExpressionNode,
+    span: SourceSpan
+  )
   case ifExpression(
     condition: ExpressionNode, thenBranch: ExpressionNode, elseBranch: ExpressionNode?, span: SourceSpan)
   case call(callee: ExpressionNode, arguments: [CallArg], span: SourceSpan)
@@ -1164,6 +1172,8 @@ extension ExpressionNode {
     case .blockExpression(_, _, let span):
       return span
     case .unsafeExpression(_, let span):
+      return span
+    case .lockedExpression(_, _, _, let span):
       return span
     case .ifExpression(_, _, _, let span):
       return span

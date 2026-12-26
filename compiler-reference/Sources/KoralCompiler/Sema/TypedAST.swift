@@ -322,6 +322,12 @@ public indirect enum TypedExpressionNode {
     body: TypedExpressionNode,
     type: Type
   )
+  case lockedExpression(
+    subject: TypedExpressionNode,
+    identifier: Symbol,
+    body: TypedExpressionNode,
+    type: Type
+  )
   /// Trait method placeholder for generic parameter method calls
   /// - traitName: The name of the trait (e.g., "Iterator", "Equatable")
   /// - traitMethodDefId: The trait method declaration identity.
@@ -611,6 +617,8 @@ extension TypedExpressionNode {
     case .whenExpression(_, _, let type):
       return type
     case .lambdaExpression(_, _, _, let type):
+      return type
+    case .lockedExpression(_, _, _, let type):
       return type
     case .traitMethodPlaceholder(_, _, _, _, _, _, let type):
       return type

@@ -30,6 +30,100 @@ type LockedPlaceStmtKind {
 };
 
 given MIRFunctionBuilder {
+    /// Lower `locked <subject> as <name> in <body>` as one paired reentrant
+    /// object-lock scope. A scoped `ScopeExit`/early transfer also releases the
+    /// lock; aliases and field accesses outside this scope never acquire it.
+    lower_locked_expression(
+        self,
+        subject: TypedExpr,
+        name: String,
+        symbol: Symbol,
+        body: TypedExpr,
+        expression_type: Type,
+    ): Option[MIRExprResult] = {
+        let subject_operand = self.lower_operand_for_expected_type(
+            subject,
+            subject.expr_type,
+        );
+        let handle = self.make_temporary(subject.expr_type, "locked");
+        self.append_statement(MIRStatement.Declare(handle.id));
+        self.append_statement(
+            MIRStatement.Assign(
+                MIRPlace.Local(handle.id),
+                MIRValue.Operand(subject_operand),
+            ),
+        );
+
+        let lock = MIRLockTarget.ObjectLock(handle.id);
+        let lock_scope = self.make_scope_id();
+        self.scope_stack.push(lock_scope);
+        self.append_statement(MIRStatement.ScopeEnter(lock_scope));
+        self.explicit_lock_target_by_scope.insert(lock_scope.raw_value, lock);
+        self.append_statement(MIRStatement.Lock(lock));
+        self.local_by_def_id.insert(symbol.def_id.id, handle.id);
+
+        let body_result = self.lower_expression(body);
+        if self.current_block_is_terminated() then {
+            let _ = name;
+            let _ = self.explicit_lock_target_by_scope.remove(lock_scope.raw_value);
+            let _ = self.local_by_def_id.remove(symbol.def_id.id);
+            let _ = self.scope_stack.pop();
+            return Option[MIRExprResult].Some(
+                MIRExprResult(
+                    expression_type,
+                    ValueCategory.RValue(),
+                    Option[MIROperand].None(),
+                    Option[MIRPlace].None(),
+                ),
+            );
+        };
+
+        let mutable body_operand = Option[MIROperand].None();
+        when body_result in {
+            .Some(result) then {
+                when result.operand in {
+                    .Some(operand) then {
+                        body_operand = Option[MIROperand].Some(operand);
+                    },
+                    .None() then when result.place in {
+                        .Some(place) then {
+                            body_operand = Option[MIROperand].Some(
+                                self.materialize(
+                                    MIRValue.PlaceRead(place, self.ownership_use(body)),
+                                    body.expr_type,
+                                ),
+                            );
+                        },
+                        .None() then {},
+                    },
+                };
+            },
+            .None() then {},
+        };
+
+        self.append_statement(MIRStatement.Unlock(lock));
+        when self.explicit_lock_deferred_drops_by_scope.remove(lock_scope.raw_value) in {
+            .Some(old_locals) then {
+                for old_local in old_locals then {
+                    self.append_statement(MIRStatement.Drop(MIRPlace.Local(old_local)));
+                };
+            },
+            .None() then {},
+        };
+        let _ = self.explicit_lock_target_by_scope.remove(lock_scope.raw_value);
+        self.append_statement(MIRStatement.ScopeExit(lock_scope));
+        let _ = self.scope_stack.pop();
+        let _ = self.local_by_def_id.remove(symbol.def_id.id);
+        return Option[MIRExprResult].Some(
+            MIRExprResult(
+                expression_type,
+                ValueCategory.RValue(),
+                body_operand,
+                Option[MIRPlace].None(),
+            ),
+        );
+    };
+
     // ── 锁相关性判定 ────────────────────────────────────────────────────────
 
     /// `let mutable` 全局绑定（Koral 存储 + accessor）才有每变量锁。foreign
@@ -51,8 +145,7 @@ given MIRFunctionBuilder {
             .Local(_) then false,
             .Global(def_id) then self.global_slot_is_locked(def_id),
             .Field(base, _) then {
-                self.context.is_locked_type(self.place_type(base))
-                    or self.place_locked_relevant(base)
+                self.place_locked_relevant(base)
             },
             .EnumPayload(base, _, _, _, _) then self.place_locked_relevant(base),
             .Deref(value, _) or .PointerElement(value, _) then self.value_locked_relevant(
@@ -399,6 +492,23 @@ given MIRFunctionBuilder {
 
     // ── 赋值写入协议（concurrency-design.md §对象锁语义）────────────────────
 
+    active_explicit_lock_scope_for_handle(
+        self,
+        handle_id: MIRLocalID,
+    ): Option[MIRScopeID] = {
+        for entry in self.explicit_lock_target_by_scope.iterator() then {
+            when entry.second in {
+                .ObjectLock(lock_handle) then {
+                    if lock_handle.raw_value == handle_id.raw_value then {
+                        return Option[MIRScopeID].Some(MIRScopeID(entry.first));
+                    };
+                },
+                .GlobalLock(_) then {},
+            };
+        };
+        return Option[MIRScopeID].None();
+    };
+
     /// 写入协议：标量 `mutable` 槽 AtomicStore；引用/多字长槽 Lock →
     /// Exchange（旧值按位转入临时，所有权转移）→ Unlock → Drop(旧值)——
     /// 释放在解锁之后，析构绝不进锁。非锁定 place 保持原 Assign 形状。
@@ -406,22 +516,30 @@ given MIRFunctionBuilder {
     lower_assignment_write(self, place: MIRPlace, value: MIRValue): Void = {
         when place in {
             .Field(base, field) then {
-                if self.context.is_locked_type(self.place_type(base)) then {
-                    let handle_id = self.load_place_owner(base).local_id_or_zero();
-                    if field.is_mutable() and self.context.is_atomic_scalar_type(
-                        field.symbol_type,
-                    ) then {
-                        self.append_statement(MIRStatement.AtomicStore(place, value));
+                let handle_id = self.load_place_owner(base).local_id_or_zero();
+                let active_scope = self.active_explicit_lock_scope_for_handle(handle_id);
+                when active_scope in {
+                    .Some(lock_scope) then {
+                        if field.is_mutable() and self.context.is_atomic_scalar_type(
+                            field.symbol_type,
+                        ) then {
+                            self.append_statement(MIRStatement.AtomicStore(place, value));
+                            return;
+                        };
+                        let old_temp = self.make_temporary(field.symbol_type, "slot_old");
+                        self.append_statement(MIRStatement.Declare(old_temp.id));
+                        self.append_statement(MIRStatement.Exchange(place, old_temp.id, value));
+                        let mutable deferred = self.explicit_lock_deferred_drops_by_scope.get(
+                            lock_scope.raw_value,
+                        ) or else List[MIRLocalID].new();
+                        deferred.push(old_temp.id);
+                        self.explicit_lock_deferred_drops_by_scope.insert(
+                            lock_scope.raw_value,
+                            deferred,
+                        );
                         return;
-                    };
-                    let lock = MIRLockTarget.ObjectLock(handle_id);
-                    let old_temp = self.make_temporary(field.symbol_type, "slot_old");
-                    self.append_statement(MIRStatement.Declare(old_temp.id));
-                    self.append_statement(MIRStatement.Lock(lock));
-                    self.append_statement(MIRStatement.Exchange(place, old_temp.id, value));
-                    self.append_statement(MIRStatement.Unlock(lock));
-                    self.append_statement(MIRStatement.Drop(MIRPlace.Local(old_temp.id)));
-                    return;
+                    },
+                    .None() then {},
                 };
                 self.append_statement(MIRStatement.Assign(place, value));
             },

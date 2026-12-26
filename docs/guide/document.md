@@ -2329,8 +2329,8 @@ let main(): Void = {
 
 What object locks deliberately do **not** promise — the same boundary Rust, Go, and Swift draw:
 
-- **No cross-access atomicity.** One access — one read or one write — is the atomicity unit. A compound operation across accesses is not atomic: `x.f = x.f + 1` is a read and a write. When a wider atomic step is genuinely needed, use `AtomicCell.update_and_get`, or keep the state under a `Mutex` of your own in an `unsafe` form.
-- **No explicit lock blocks.** The language offers no second critical-section spelling.
+- **No cross-access atomicity outside an explicit lock.** One access — one read or one write — is the default atomicity unit. A compound operation across accesses is not atomic: `x.f = x.f + 1` is a read and a write. Use `locked <object> as <name> in <body>` for a reentrant object-critical section. For wider cross-object or application-defined atomic steps, use `AtomicCell.update_and_get`, or keep the state under a `Mutex` of your own in an `unsafe` form.
+- **Explicit lock scope is name-scoped.** Only the exact binder name may access mutable fields inside `locked ... as name in ...`; passing it to another variable does not grant alias access. There are no condition variables in the lock block.
 - **No deadlock freedom.** Short locks can still deadlock against `std` locks through user code.
 - **No memory-ordering promises** beyond sequential consistency for these accesses and what the atomic APIs state.
 

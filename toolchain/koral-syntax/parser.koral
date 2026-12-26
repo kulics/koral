@@ -2707,6 +2707,9 @@ given CstParser {
             .KwUnsafe() then {
                 return self.parse_unsafe_expr();
             },
+            .KwLocked() then {
+                return self.parse_locked_expr();
+            },
             _ then {},
         };
 
@@ -2809,6 +2812,29 @@ given CstParser {
         };
         let block = self.parse_block_expr() or return;
         return .Ok(.UnsafeBlock(unsafe_kw, block));
+    };
+
+    private parse_locked_expr(self): Result[CstExpr] = {
+        let locked_kw = self.eat();
+        let subject = self.parse_postfix() or return;
+        if not self.check(.KwAs()) then {
+            return .Error("Parse error: Expected 'as' in locked expression");
+        };
+        let as_kw = self.eat();
+        if not self.peek() is .Ident(_) then {
+            return .Error("Parse error: Expected locked binder name");
+        };
+        let name = self.eat();
+        if not self.check(.KwIn()) then {
+            return .Error("Parse error: Expected 'in' in locked expression");
+        };
+        let in_kw = self.eat();
+        let body = if self.check(.LBrace()) then {
+            self.parse_block_expr() or return
+        } else {
+            self.parse_expr() or return
+        };
+        return .Ok(.LockedBlock(locked_kw, subject, as_kw, name, in_kw, body));
     };
 
     private parse_collection_literal(self): Result[CstExpr] = {

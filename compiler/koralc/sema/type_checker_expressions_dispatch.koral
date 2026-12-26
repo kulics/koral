@@ -2051,9 +2051,10 @@ given TypeChecker {
             body.expr_type,
             false,
         );
-        return make_typed_expr(
+        return make_typed_expr_at(
             TypedExprKind.LambdaExpr(params, body.expr_type, body),
             lambda_type,
+            unknown_span(),
         );
     };
 
@@ -2349,6 +2350,12 @@ given TypeChecker {
                 for seg in copied_path then {
                     let is_last_seg = seg_index == copied_path.count() - 1;
                     seg_index = seg_index + 1;
+                    self.report_locked_mutable_field_access(
+                        base,
+                        current_type,
+                        seg,
+                        expr_span(expr),
+                    );
                     current_type = when current_type in {
                         .PointerType(inner) or .MutablePointerType(inner) then {
                             let segment_type = self.resolve_member_type_ref(inner, seg);
@@ -4493,6 +4500,204 @@ given TypeChecker {
         return self.check_expr_core_ref(block, expected, scope);
     };
 
+    check_locked_expr_ref(
+        self,
+        subject: Expr,
+        name: String,
+        body: Expr,
+        span: SourceSpan,
+        expected: Option[Type],
+        scope: Scope,
+    ): TypedExpr = {
+        let typed_subject = self.check_expr_scoped_ref(subject, .None(), scope);
+        if not self.context().is_locked_type(typed_subject.expr_type) then {
+            self.push_diagnostic_at_span(
+                "locked expression subject must be a 'sendable mutable' object",
+                expr_span(subject),
+            );
+            return make_typed_expr_at(
+                TypedExprKind.LockedExpr(
+                    typed_subject,
+                    name,
+                    Symbol(
+                        def_id_invalid(),
+                        typed_subject.expr_type,
+                        SymbolKind.Variable(VariableKind.Value()),
+                    ),
+                    make_typed_expr_at(
+                        TypedExprKind.Block(
+                            List[TypedStatement].new(),
+                            Option[TypedExpr].None(),
+                        ),
+                        Type.VoidType(),
+                        expr_span(body),
+                    ),
+                ),
+                    Type.VoidType(),
+                    span,
+            );
+        };
+        let def_id = self.allocate_unindexed_def_id(name, DefKind.Variable());
+        let binder = Symbol(
+            def_id,
+            typed_subject.expr_type,
+            SymbolKind.Variable(VariableKind.Value()),
+        );
+        let context = self.context();
+        context.set_span(def_id, span);
+        let body_scope = Scope.new_child(scope);
+        body_scope.define(context, binder);
+        let was_bound = self.storage.locked_binder_names.contains(name);
+        self.storage.locked_binder_names.insert(name);
+        let typed_body = self.check_expr_core_ref(body, expected, body_scope);
+        if not was_bound then {
+            let _ = self.storage.locked_binder_names.remove(name);
+        };
+        return make_typed_expr_at(
+            TypedExprKind.LockedExpr(
+                typed_subject,
+                name,
+                binder,
+                typed_body,
+            ),
+            typed_body.expr_type,
+            span,
+        );
+    };
+
+    locked_owner_type(self, owner_type: Type): Type = {
+            let mutable current = owner_type;
+            let mutable again = true;
+            while again then {
+                when current in {
+                    .ReferenceType(inner) or .MutableReferenceType(inner)
+                    or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner)
+                    or .PointerType(inner) or .MutablePointerType(inner)
+                    or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then {
+                        current = inner;
+                    },
+                    _ then {
+                        again = false;
+                    },
+                };
+            };
+            return current;
+        };
+
+        locked_field_is_mutable(self, owner_type: Type, field_name: String): Bool = {
+            let owner = self.locked_owner_type(owner_type);
+            return when owner in {
+                .StructureType(def_id) then {
+                    let mutable found = false;
+                    when self.context().get_struct_fields(def_id) in {
+                        .Some(fields) then {
+                            for field in fields then {
+                                if field.name == field_name then {
+                                    found = field.is_mutable;
+                                };
+                            };
+                        },
+                        .None() then {},
+                    };
+                    found
+                },
+                .GenericStruct(template_def_id, _) then {
+                    let mutable found = false;
+                    when self.storage.generic_templates.struct_by_def_id(template_def_id) in {
+                        .Some(template) then {
+                            for field in template.fields then {
+                                if field.name == field_name then {
+                                    found = field.is_mutable;
+                                };
+                            };
+                        },
+                        .None() then {},
+                    };
+                    found
+                },
+                _ then false,
+            };
+        };
+
+        locked_source_root_name(self, base: Expr): Option[String] = {
+            return when base in {
+                .Identifier(name, _) then Option[String].Some(name),
+                .MemberPath(inner, _, _) then self.locked_source_root_name(inner),
+                .RefExpr(inner, _, _) or .PtrExpr(inner, _, _) or .DerefExpr(inner, _) or .UnsafeDerefExpr(inner, _) then self.locked_source_root_name(inner),
+                _ then Option[String].None(),
+            };
+        };
+
+        locked_typed_root_name(self, expr: TypedExpr): Option[String] = {
+            return when expr.expr_kind in {
+                .Variable(symbol) then Option[String].Some(
+                    self.context().symbol_name(symbol),
+                ),
+                .MemberPath(base, _) then self.locked_typed_root_name(base),
+                .RefExpr(inner) or .PtrExpr(inner) or .DerefExpr(inner) or .UnsafeDerefExpr(inner) then self.locked_typed_root_name(inner),
+                _ then Option[String].None(),
+            };
+        };
+
+        report_locked_mutable_field_access(
+            self,
+            base: Expr,
+            owner_type: Type,
+            field_name: String,
+            span: SourceSpan,
+        ): Void = {
+            let owner = self.locked_owner_type(owner_type);
+            if not self.locked_field_is_mutable(owner, field_name) then {
+                return;
+            };
+            if not self.context().is_locked_type(owner) then {
+                return;
+            };
+            let root_name = self.locked_source_root_name(base);
+            let allowed = when root_name in {
+                .Some(name) then self.storage.locked_binder_names.contains(name),
+                .None() then false,
+            };
+            if not allowed then {
+                self.push_diagnostic_at_span(
+                    "Mutable field '\(field_name)' of a 'sendable mutable' object can only be accessed by its 'locked ... as name in ...' binder",
+                    span,
+                );
+            };
+        };
+
+        report_locked_mutable_field_access_typed(
+            self,
+            target: TypedExpr,
+            span: SourceSpan,
+        ): Void = {
+            when target.expr_kind in {
+                .MemberPath(base, path) then {
+                    let root_name = self.locked_typed_root_name(base);
+                    let mutable owner_type = base.expr_type;
+                    for segment in path then {
+                        let field_name = self.context().symbol_name(segment);
+                        let owner = self.locked_owner_type(owner_type);
+                        if self.locked_field_is_mutable(owner, field_name)
+                            and self.context().is_locked_type(owner) then {
+                            let allowed = when root_name in {
+                                .Some(name) then self.storage.locked_binder_names.contains(name),
+                                .None() then false,
+                            };
+                            if not allowed then {
+                                self.push_diagnostic_at_span(
+                                    "Mutable field '\(field_name)' of a 'sendable mutable' object can only be accessed by its 'locked ... as name in ...' binder",
+                                    span,
+                                );
+                            };
+                        };
+                        owner_type = segment.symbol_type;
+                    };
+                },
+                _ then {},
+            };
+        };
+
     check_expr_core_ref(
         self,
         expr: Expr,
@@ -4526,6 +4731,14 @@ given TypeChecker {
                 scope,
             ),
             .UpgradeExpr(_, _) then self.check_reference_expr_ref(expr, expected, scope),
+            .LockedExpr(subject, name, body, span) then self.check_locked_expr_ref(
+                subject,
+                name,
+                body,
+                span,
+                expected,
+                scope,
+            ),
             .UnsafeExpr(block, _) then self.check_unsafe_expr_ref(block, expected, scope),
             .ArithmeticExpr(left, op, right, _) then self.check_arithmetic_expr_ref(
                 left,

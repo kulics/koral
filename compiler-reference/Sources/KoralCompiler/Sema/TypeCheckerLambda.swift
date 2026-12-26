@@ -311,6 +311,11 @@ extension TypeChecker {
       try collectCapturedVariables(expr: block, localNames: localNames, captures: &captures)
       return
 
+    case .lockedExpression(let subject, _, let body, _):
+      try collectCapturedVariables(expr: subject, localNames: localNames, captures: &captures)
+      try collectCapturedVariables(expr: body, localNames: localNames, captures: &captures)
+      return
+
     case .blockExpression(let statements, let tailExpression, _):
       var blockLocalNames = localNames
       for stmt in statements {
@@ -510,6 +515,9 @@ extension TypeChecker {
       try collectCapturedVariables(expr: chain, localNames: localNames, captures: &captures)
 
     case .flowBindExpression(_, let body, _):
+      try collectCapturedVariables(expr: body, localNames: localNames, captures: &captures)
+    case .lockedExpression(let subject, _, let body, _):
+      try collectCapturedVariables(expr: subject, localNames: localNames, captures: &captures)
       try collectCapturedVariables(expr: body, localNames: localNames, captures: &captures)
     }
   }

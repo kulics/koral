@@ -711,6 +711,8 @@ private final class MIRFunctionBuilder {
   private var patternPlaceByDefId: [UInt64: MIRPlace] = [:]
   private var loopStack: [(continueBlock: MIRBlockID, breakBlock: MIRBlockID, scopeDepth: Int)] = []
   private var scopeStack: [MIRScopeID] = []
+  private var explicitLockTargetByScope: [MIRScopeID: MIRLockTarget] = [:]
+  private var explicitLockDeferredDropsByScope: [MIRScopeID: [MIRLocalID]] = [:]
   // In-flight object-lock critical sections (lock emitted, unlock not yet).
   // Early exits (return / break / continue) leaving a held section must
   // release, or the lock stays held forever and other threads deadlock
@@ -944,6 +946,13 @@ private final class MIRFunctionBuilder {
       return MIRExprResult(type: symbol.type, category: expression.valueCategory, operand: nil, place: place)
     case .blockExpression(let statements, let tailExpression, let type):
       return lowerBlock(statements: statements, tailExpression: tailExpression, type: type)
+    case .lockedExpression(let subject, let identifier, let body, let type):
+      return lowerLockedExpression(
+        subject: subject,
+        identifier: identifier,
+        body: body,
+        type: type
+      )
     case .ifExpression(let condition, let thenBranch, let elseBranch, let type):
       return lowerIfExpression(condition: condition, thenBranch: thenBranch, elseBranch: elseBranch, type: type)
     case .ifPatternExpression(let subject, let pattern, let bindings, let thenBranch, let elseBranch, let type):
@@ -1135,6 +1144,69 @@ private final class MIRFunctionBuilder {
     }
   }
 
+  private func lowerLockedExpression(
+    subject: TypedExpressionNode,
+    identifier: Symbol,
+    body: TypedExpressionNode,
+    type: Type
+  ) -> MIRExprResult? {
+    let subjectOperand = lowerOperand(subject)
+    guard !currentBlockIsTerminated else { return nil }
+
+    let handle = makeTemporary(type: subject.type, nameHint: "locked")
+    append(.declare(handle.id))
+    append(.assign(.local(handle.id), .operand(subjectOperand)))
+
+    let lock = MIRLockTarget.objectLock(handle.id)
+    let lockScope = makeScopeID()
+    scopeStack.append(lockScope)
+    append(.scopeEnter(lockScope))
+    explicitLockTargetByScope[lockScope] = lock
+    append(.lock(lock))
+    localByDefId[identifier.defId.id] = handle.id
+
+    guard let bodyResult = lowerExpression(body) else {
+      explicitLockTargetByScope.removeValue(forKey: lockScope)
+      localByDefId.removeValue(forKey: identifier.defId.id)
+      _ = scopeStack.popLast()
+      return MIRExprResult(type: type, category: .rvalue, operand: nil, place: nil)
+    }
+
+    if currentBlockIsTerminated {
+      explicitLockTargetByScope.removeValue(forKey: lockScope)
+      localByDefId.removeValue(forKey: identifier.defId.id)
+      _ = scopeStack.popLast()
+      return MIRExprResult(type: type, category: .rvalue, operand: nil, place: nil)
+    }
+
+    var bodyOperand: MIROperand?
+    if let operand = bodyResult.operand {
+      bodyOperand = operand
+    } else if let place = bodyResult.place {
+      bodyOperand = materialize(
+        .placeRead(place, ownership: ownershipUse(for: body)),
+        type: body.type
+      )
+    }
+
+    append(.unlock(lock))
+    explicitLockTargetByScope.removeValue(forKey: lockScope)
+    if let oldLocals = explicitLockDeferredDropsByScope.removeValue(forKey: lockScope) {
+      for oldLocal in oldLocals {
+        append(.drop(.local(oldLocal)))
+      }
+    }
+    append(.scopeExit(lockScope))
+    _ = scopeStack.popLast()
+    localByDefId.removeValue(forKey: identifier.defId.id)
+    return MIRExprResult(
+      type: type,
+      category: .rvalue,
+      operand: bodyOperand,
+      place: nil
+    )
+  }
+
   private func lowerBlock(statements: [TypedStatementNode], tailExpression: TypedExpressionNode?, type: Type) -> MIRExprResult? {
     let parentScopeDepth = scopeStack.count
     let scope = makeScopeID()
@@ -1315,6 +1387,15 @@ private final class MIRFunctionBuilder {
     for scope in scopeStack[baseScopeDepth...].reversed() {
       emitDeferredExpressions(for: scope)
       guard !currentBlockIsTerminated else { return }
+      if let lock = explicitLockTargetByScope[scope] {
+        append(.unlock(lock))
+        explicitLockTargetByScope.removeValue(forKey: scope)
+        if let oldLocals = explicitLockDeferredDropsByScope.removeValue(forKey: scope) {
+          for oldLocal in oldLocals {
+            append(.drop(.local(oldLocal)))
+          }
+        }
+      }
       append(.scopeExit(scope))
     }
   }
@@ -4895,7 +4976,7 @@ private final class MIRFunctionBuilder {
     case .global(let defId):
       return globalSlotIsLocked(defId)
     case .field(let base, _):
-      return context.isLockedType(placeType(base)) || placeLockedRelevant(base)
+      return placeLockedRelevant(base)
     case .enumPayload(let base, _, _, _, _):
       return placeLockedRelevant(base)
     case .deref(let base, _), .pointerElement(let base, _):
@@ -5203,22 +5284,31 @@ private final class MIRFunctionBuilder {
   /// AFTER the unlock, so a destructor never runs inside the lock. A
   /// non-locked place keeps the plain Assign shape. The place is already
   /// rewritten (locked base-chain links are local handles).
+  private func activeExplicitLockScope(for handleID: MIRLocalID) -> MIRScopeID? {
+    for (scope, target) in explicitLockTargetByScope {
+      if case .objectLock(let lockHandle) = target,
+         lockHandle == handleID {
+        return scope
+      }
+    }
+    return nil
+  }
+
   private func lowerAssignmentWrite(_ place: MIRPlace, value: MIRValue) {
     switch place {
     case .field(let base, let field):
-      if context.isLockedType(placeType(base)) {
-        let handleID = localIDOrZero(loadPlaceOwner(base))
+      let handleID = localIDOrZero(loadPlaceOwner(base))
+      if let lockScope = activeExplicitLockScope(for: handleID) {
         if fieldIsMutable(field), context.isAtomicScalarType(field.type) {
           append(.atomicStore(place, value))
           return
         }
-        let lock = MIRLockTarget.objectLock(handleID)
         let oldTemp = makeTemporary(type: field.type, nameHint: "slot_old")
         append(.declare(oldTemp.id))
-        append(.lock(lock))
         append(.exchange(place, oldTemp.id, value))
-        append(.unlock(lock))
-        append(.drop(.local(oldTemp.id)))
+        var deferred = explicitLockDeferredDropsByScope[lockScope] ?? []
+        deferred.append(oldTemp.id)
+        explicitLockDeferredDropsByScope[lockScope] = deferred
         return
       }
       append(.assign(place, value))
