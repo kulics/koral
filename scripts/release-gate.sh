@@ -272,6 +272,7 @@ dangling="$(grep -hE '^[a-zA-Z_][a-zA-Z0-9_]*\(\);' "$WORK/s3"/koralc_*.c | wc -
 test "$dangling" = "0"
 echo "[release-gate] dangling scan OK"
 
+echo "[release-gate] stage2 version: $("$WORK/s2/koralc$EXE" --version)"
 "$WORK/s2/koralc$EXE" --version | grep -Fx "$EXPECTED_VERSION"
 echo "[release-gate] version identity OK"
 
