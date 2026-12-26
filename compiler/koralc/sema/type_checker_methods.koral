@@ -29,16 +29,16 @@ given TypeChecker {
 
     method_param_count(self, method: Symbol): Int = {
         return when method.symbol_type in {
-            .FunctionType(params, _, _) or .ForeignFunctionType(params, _) then params.count(),
+            .FunctionType(params, _, _) or .ForeignFunctionType(params, _) then params.count(
+            ),
             _ then 0,
         };
     };
 
     method_param_type(self, method: Symbol, index: Int): Option[Type] = {
         return when method.symbol_type in {
-            .FunctionType(params, _, _) or .ForeignFunctionType(params, _) then if index < params.count() then Option[Type].Some(
-                (params[index]).param_type,
-            ) else Option[Type].None(),
+            .FunctionType(params, _, _) or .ForeignFunctionType(params, _) then if index < params.count(
+            ) then Option[Type].Some((params[index]).param_type) else Option[Type].None(),
             _ then Option[Type].None(),
         };
     };
@@ -61,7 +61,9 @@ given TypeChecker {
     };
 
     receiver_wrapper_is_mutable(self, receiver_type: Type): Bool = {
-        return type_is_mutable_handle(self.normalize_method_receiver_type(receiver_type));
+        return type_is_mutable_handle(
+            self.normalize_method_receiver_type(receiver_type),
+        );
     };
 
     receiver_wrapper_mutability_compatible(
@@ -164,8 +166,7 @@ given TypeChecker {
     builtin_subscript_base_type(self, t: Type): Type = {
         let _ = self;
         return when t in {
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-            or .MutableBorrowedReferenceType(inner) then inner,
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) then inner,
             _ then t,
         };
     };
@@ -274,11 +275,7 @@ given TypeChecker {
     /// unsafe-deref 就是数组存储里的一个位点。裸指针（`*T`）保持不查边界，
     /// 那是逃生通道；定长数组的数字下标查边界，见
     /// `wrap_fixed_array_index_with_bounds_check`。
-    build_fixed_array_element_place(
-        self,
-        base: TypedExpr,
-        index: TypedExpr,
-    ): TypedExpr = {
+    build_fixed_array_element_place(self, base: TypedExpr, index: TypedExpr): TypedExpr = {
         let base_type = self.builtin_subscript_base_type(base.expr_type);
         let element = when base_type in {
             .FixedArrayType(_, inner) then inner,
@@ -315,7 +312,11 @@ given TypeChecker {
             Type.MutablePointerType(element),
         );
         let offset_expr = make_typed_expr(
-            TypedExprKind.ArithmeticExpr(data_ptr, ArithmeticOperator.Add(), checked_index),
+            TypedExprKind.ArithmeticExpr(
+                data_ptr,
+                ArithmeticOperator.Add(),
+                checked_index,
+            ),
             Type.MutablePointerType(element),
         );
         return make_typed_expr(TypedExprKind.UnsafeDerefExpr(offset_expr), element);
@@ -351,7 +352,10 @@ given TypeChecker {
         };
         let panic_expr = Expr.Call(
             Expr.Identifier("panic", span),
-            [Expr.StringLiteral("Fixed array index out of bounds: length \(length)", span)],
+            [Expr.StringLiteral(
+                "Fixed array index out of bounds: length \(length)",
+                span,
+            )],
             span,
         );
         let panic_call = self.check_expr_scoped_ref(
@@ -386,9 +390,7 @@ given TypeChecker {
         // widths (where the lower half is vacuous and would only earn a C
         // "always false" warning).
         let index_is_signed = when index.expr_type in {
-            .IntType() or .Int8Type() or .Int16Type() or .Int32Type() or .Int64Type()
-            or .WrappingIntType() or .WrappingInt8Type() or .WrappingInt16Type()
-            or .WrappingInt32Type() or .WrappingInt64Type() then true,
+            .IntType() or .Int8Type() or .Int16Type() or .Int32Type() or .Int64Type() or .WrappingIntType() or .WrappingInt8Type() or .WrappingInt16Type() or .WrappingInt32Type() or .WrappingInt64Type() then true,
             _ then false,
         };
         let condition = if index_is_signed then make_typed_expr_at(
@@ -414,8 +416,7 @@ given TypeChecker {
             ),
             Type.BoolType(),
             span,
-        )
-        else upper_bound_violated;
+        ) else upper_bound_violated;
         let guard_stmt = TypedStatement.IfStmt(
             condition,
             make_typed_expr_at(
@@ -431,10 +432,7 @@ given TypeChecker {
         );
         return make_typed_expr_at(
             TypedExprKind.Block(
-                [
-                    TypedStatement.LetStmt(tmp_symbol, index, span),
-                    guard_stmt,
-                ],
+                [TypedStatement.LetStmt(tmp_symbol, index, span), guard_stmt],
                 Option[TypedExpr].Some(
                     make_typed_expr_at(
                         TypedExprKind.Variable(tmp_symbol),
@@ -452,8 +450,9 @@ given TypeChecker {
     std_type_arguments(self, t: Type): List[Type] = {
         return when t in {
             .GenericStruct(_, args) or .GenericEnum(_, args) then args,
-            .StructureType(def_id) or .EnumType(def_id) then self.context().get_type_arguments(def_id) or else List[Type].new(
-            ),
+            .StructureType(def_id) or .EnumType(def_id) then self.context().get_type_arguments(
+                def_id,
+            ) or else List[Type].new(),
             _ then List[Type].new(),
         };
     };
@@ -527,9 +526,9 @@ given TypeChecker {
                         .Some(param_type),
                         Option[SourceSpan].None(),
                     );
-                    if not self.same_expr_type(coerced.expr_type, param_type)
-                    and not self.is_unresolved_expr_type(coerced.expr_type)
-                    and not self.is_unresolved_expr_type(param_type) then {
+                    if not self.same_expr_type(coerced.expr_type, param_type) and not self.is_unresolved_expr_type(
+                        coerced.expr_type,
+                    ) and not self.is_unresolved_expr_type(param_type) then {
                         self.push_diagnostic_at_span(
                             self.type_mismatch_message(param_type, coerced.expr_type),
                             self.typed_expr_span(base),
@@ -555,11 +554,7 @@ given TypeChecker {
             };
             let param_type = self.method_param_type(method, param_idx) or else Type.Unknown(
             );
-            self.infer_type_bindings(
-                param_type,
-                pair.second.expr_type,
-                bindings,
-            );
+            self.infer_type_bindings(param_type, pair.second.expr_type, bindings);
         };
 
         let bound_method = self.bind_method_symbol_type(method, bindings);
@@ -683,15 +678,10 @@ given TypeChecker {
                     // The element slot is addressable storage (the container's
                     // own), so a reference to it is fine -- unlike a get result
                     // copy.
-                    let slot_place = self.build_builtin_subscript_slot_place(
-                        base,
-                        args,
-                    );
+                    let slot_place = self.build_builtin_subscript_slot_place(base, args);
                     let expected_ref_type = if is_mutable then Option[Type].Some(
                         Type.MutableReferenceType(slot_place.expr_type),
-                    ) else Option[Type].Some(
-                        Type.ReferenceType(slot_place.expr_type),
-                    );
+                    ) else Option[Type].Some(Type.ReferenceType(slot_place.expr_type));
                     self.adapt_expr_to_expected_type(slot_place, expected_ref_type)
                 },
                 .Slice(_, false) then {
@@ -734,8 +724,7 @@ given TypeChecker {
                         base.expr_type,
                     );
                     let pointer_expr = when base.expr_type in {
-                        .ReferenceType(_) or .MutableReferenceType(_) or .BorrowedReferenceType(_)
-                        or .MutableBorrowedReferenceType(_) then make_typed_expr(
+                        .ReferenceType(_) or .MutableReferenceType(_) or .BorrowedReferenceType(_) or .MutableBorrowedReferenceType(_) then make_typed_expr(
                             TypedExprKind.DerefExpr(base),
                             pointer_base_type,
                         ),
@@ -944,8 +933,8 @@ given TypeChecker {
     method_owner_for_name(self, name: String): Option[MethodOwner] = {
         return when self.try_resolve_named_type_without_diag(name) in {
             .Some(t) then if self.is_std_type(t, "Weak") then Option[MethodOwner].Some(
-                    MethodOwner.Builtin("WeakRef"),
-                ) else Option[MethodOwner].Some(self.extension_template_key(t)),
+                MethodOwner.Builtin("WeakRef"),
+            ) else Option[MethodOwner].Some(self.extension_template_key(t)),
             .None() then Option[MethodOwner].None(),
         };
     };
@@ -995,13 +984,25 @@ given TypeChecker {
         msg.push_string("' for type '");
         msg.push_string(self.context().type_display_name(base_type));
         msg.push_string("' via trait extensions");
-        self.push_diagnostic(msg.to_string(), span);
+        if is_known_span(span) then {
+            self.push_diagnostic(msg.to_string(), span);
+        } else {
+            self.storage.diagnostics.push(
+                make_diagnostic(
+                    DiagnosticStage.Semantic(),
+                    self.storage.file_path,
+                    msg.to_string(),
+                    unknown_span(),
+                ),
+            );
+        };
     };
 
     /// 同名工具方法出现在多个 trait 工具源时，未限定调用报歧义——guide
     /// 「Override and Conflict Rules」：Koral 不隐式选择，`Type(Trait).method`
-    /// 的完全限定调用显式消歧（那条路不经过这里）。inherent / requirement
-    /// 占位时冲突代数保证唯一胜者（工具让位），不歧义。返回 true 表示已
+    /// 的完全限定调用显式消歧（那条路不经过这里）。Tool 与 Inherent /
+    /// Requirement 的重叠已在声明点报告歧义，不再由调用点让位或覆盖。
+    /// 返回 true 表示已
     /// 报，调用方放弃解析。
     ambiguous_tool_method_at_call(
         self,
@@ -1031,9 +1032,7 @@ given TypeChecker {
                 .Inherent() then return false,
                 .Requirement(_) then return false,
                 .Tool(_) then {
-                    let src = self.context().get_original_def_id(
-                        r.source_def_id,
-                    ) or else r.source_def_id;
+                    let src = self.context().get_original_def_id(r.source_def_id) or else r.source_def_id;
                     let mutable seen_src = false;
                     for t in tool_sources then {
                         if t == src then {
@@ -1136,15 +1135,11 @@ given TypeChecker {
                                 child.define_type("Self", self_type);
                                 // Set current_scope BEFORE resolving so generic params are visible
                                 self.storage.current_scope = child;
-                                for pair in parent_info.type_params.lazy().zip[
-                                    TypeNode,
-                                    ListIterator[TypeNode],
-                                    List[TypeNode],
-                                ](parent.type_arg_nodes) then {
+                                for pair in parent_info.type_params.lazy().zip[TypeNode, ListIterator[TypeNode], List[TypeNode]](
+                                    parent.type_arg_nodes,
+                                ) then {
                                     let param_name = pair.first;
-                                    let resolved = self.resolve_type(
-                                        pair.second,
-                                    );
+                                    let resolved = self.resolve_type(pair.second);
                                     child.define_type(param_name, resolved);
                                 };
                                 // Recurse with child scope active
@@ -1187,15 +1182,15 @@ given TypeChecker {
             return false;
         };
         return when t in {
-            .StructureType(def_id) or .EnumType(def_id) then def_id == want or self.context().get_template_def_id(
-                def_id,
-            ) == want,
+            .StructureType(def_id) or .EnumType(def_id) then def_id == want or self.context(
+            ).get_template_def_id(def_id) == want,
             // Identity: compare declarations, never spellings.
             .GenericStruct(tplDefId, _) then tplDefId == want,
             .GenericEnum(template_def_id, _) then template_def_id == want,
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-            or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
-            or .MutableWeakReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then self.is_std_type(inner, name),
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then self.is_std_type(
+                inner,
+                name,
+            ),
             _ then false,
         };
     };
@@ -1300,8 +1295,7 @@ given TypeChecker {
         // produced C that clang refuses. `?T` keeps its wrapper, so the lookup
         // lands in the no-fields case below and the caller reports the member.
         let inner_type = when base_type_ref in {
-            .MutableReferenceType(inner) or .MutablePointerType(inner) or .ReferenceType(inner)
-            or .MutableBorrowedReferenceType(inner) or .BorrowedReferenceType(inner) or .PointerType(inner) then inner,
+            .MutableReferenceType(inner) or .MutablePointerType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .BorrowedReferenceType(inner) or .PointerType(inner) then inner,
             _ then base_type_ref,
         };
         return when inner_type in {
@@ -1375,11 +1369,9 @@ given TypeChecker {
                 when self.storage.generic_templates.struct_by_def_id(template_def_id) in {
                     .Some(struct_template) then {
                         let mutable bindings = Dict[String, Type].new();
-                        for pair in struct_template.type_parameters.lazy().zip[
-                            Type,
-                            ListIterator[Type],
-                            List[Type],
-                        ](args) then {
+                        for pair in struct_template.type_parameters.lazy().zip[Type, ListIterator[Type], List[Type]](
+                            args,
+                        ) then {
                             bindings.insert(pair.first.name, (pair.second));
                         };
                         self.apply_type_bindings(raw_field_type, bindings)
@@ -1468,9 +1460,11 @@ given TypeChecker {
                             );
                             if not self.is_unresolved_expr_type(resolved_existing) then {
                                 bindings.insert(name, resolved_existing);
-                            } else if not self.is_unresolved_expr_type(normalized_concrete)
-                                and not self.contains_generic_parameter(normalized_concrete)
-                                then {
+                            } else if not self.is_unresolved_expr_type(
+                                normalized_concrete,
+                            ) and not self.contains_generic_parameter(
+                                normalized_concrete,
+                            ) then {
                                 bindings.insert(name, normalized_concrete);
                             };
                         };
@@ -1482,8 +1476,7 @@ given TypeChecker {
             },
             .ReferenceType(p_inner) then {
                 when normalized_concrete in {
-                    .ReferenceType(c_inner) or .MutableReferenceType(c_inner)
-                    or .BorrowedReferenceType(c_inner) or .MutableBorrowedReferenceType(c_inner) then self.infer_type_bindings(
+                    .ReferenceType(c_inner) or .MutableReferenceType(c_inner) or .BorrowedReferenceType(c_inner) or .MutableBorrowedReferenceType(c_inner) then self.infer_type_bindings(
                         p_inner,
                         c_inner,
                         bindings,
@@ -1503,8 +1496,7 @@ given TypeChecker {
             },
             .BorrowedReferenceType(p_inner) then {
                 when normalized_concrete in {
-                    .ReferenceType(c_inner) or .MutableReferenceType(c_inner)
-                    or .BorrowedReferenceType(c_inner) or .MutableBorrowedReferenceType(c_inner) then self.infer_type_bindings(
+                    .ReferenceType(c_inner) or .MutableReferenceType(c_inner) or .BorrowedReferenceType(c_inner) or .MutableBorrowedReferenceType(c_inner) then self.infer_type_bindings(
                         p_inner,
                         c_inner,
                         bindings,
@@ -1566,11 +1558,9 @@ given TypeChecker {
                 when normalized_concrete in {
                     .FunctionType(c_params, c_ret, _) then {
                         if p_params.count() == c_params.count() then {
-                            for pair in p_params.lazy().zip[
-                                FunctionParamEntry,
-                                ListIterator[FunctionParamEntry],
-                                List[FunctionParamEntry],
-                            ](c_params) then {
+                            for pair in p_params.lazy().zip[FunctionParamEntry, ListIterator[FunctionParamEntry], List[FunctionParamEntry]](
+                                c_params,
+                            ) then {
                                 self.infer_type_bindings(
                                     (pair.first.param_type),
                                     (pair.second.param_type),
@@ -1590,13 +1580,15 @@ given TypeChecker {
                 when normalized_concrete in {
                     .GenericStruct(c_def_id, c_args) then {
                         let same_tpl = p_def_id == c_def_id;
-                        let slice_narrow = self.slice_window_template_is(p_def_id, false) and self.slice_window_template_is(c_def_id, true);
-                        if (same_tpl or slice_narrow) and p_args.count() == c_args.count() then {
-                            for pair in p_args.lazy().zip[
-                                Type,
-                                ListIterator[Type],
-                                List[Type],
-                            ](c_args) then {
+                        let slice_narrow = self.slice_window_template_is(p_def_id, false) and self.slice_window_template_is(
+                            c_def_id,
+                            true,
+                        );
+                        if (same_tpl or slice_narrow) and p_args.count() == c_args.count(
+                        ) then {
+                            for pair in p_args.lazy().zip[Type, ListIterator[Type], List[Type]](
+                                c_args,
+                            ) then {
                                 self.infer_type_bindings(
                                     (pair.first),
                                     (pair.second),
@@ -1613,11 +1605,9 @@ given TypeChecker {
                 when normalized_concrete in {
                     .GenericEnum(c_def_id, c_args) then {
                         if p_def_id == c_def_id and p_args.count() == c_args.count() then {
-                            for pair in p_args.lazy().zip[
-                                Type,
-                                ListIterator[Type],
-                                List[Type],
-                            ](c_args) then {
+                            for pair in p_args.lazy().zip[Type, ListIterator[Type], List[Type]](
+                                c_args,
+                            ) then {
                                 self.infer_type_bindings(
                                     (pair.first),
                                     (pair.second),
@@ -1637,8 +1627,7 @@ given TypeChecker {
         // Same no-peel rule as `resolve_member_type_ref`: a weak handle declares
         // no members, so nothing on one can be mutable by declaration.
         let inner_type = when base_type in {
-            .MutableReferenceType(inner) or .MutablePointerType(inner) or .ReferenceType(inner)
-            or .MutableBorrowedReferenceType(inner) or .BorrowedReferenceType(inner) or .PointerType(inner) then inner,
+            .MutableReferenceType(inner) or .MutablePointerType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .BorrowedReferenceType(inner) or .PointerType(inner) then inner,
             _ then base_type,
         };
         return when inner_type in {
@@ -1707,8 +1696,7 @@ given TypeChecker {
                 }
             },
             .ReferenceType(p_inner) then when normalized_concrete in {
-                .ReferenceType(c_inner) or .MutableReferenceType(c_inner) or .BorrowedReferenceType(c_inner)
-                or .MutableBorrowedReferenceType(c_inner) then self.infer_type_bindings_persistent(
+                .ReferenceType(c_inner) or .MutableReferenceType(c_inner) or .BorrowedReferenceType(c_inner) or .MutableBorrowedReferenceType(c_inner) then self.infer_type_bindings_persistent(
                     p_inner,
                     c_inner,
                     bindings,
@@ -1724,8 +1712,7 @@ given TypeChecker {
                 _ then bindings,
             },
             .BorrowedReferenceType(p_inner) then when normalized_concrete in {
-                .ReferenceType(c_inner) or .MutableReferenceType(c_inner) or .BorrowedReferenceType(c_inner)
-                or .MutableBorrowedReferenceType(c_inner) then self.infer_type_bindings_persistent(
+                .ReferenceType(c_inner) or .MutableReferenceType(c_inner) or .BorrowedReferenceType(c_inner) or .MutableBorrowedReferenceType(c_inner) then self.infer_type_bindings_persistent(
                     p_inner,
                     c_inner,
                     bindings,
@@ -1808,24 +1795,24 @@ given TypeChecker {
                 _ then bindings,
             },
             .ForeignFunctionType(p_params, p_ret) then when normalized_concrete in {
-                    .FunctionType(c_params, c_ret, _) or .ForeignFunctionType(c_params, c_ret) then {
-                        if p_params.count() != c_params.count() then {
-                            return bindings;
-                        };
-                        let mutable current_bindings = bindings;
-                        let mutable i = 0;
-                        while i < p_params.count() then {
-                            current_bindings = self.infer_type_bindings_persistent(
-                                (p_params[i]).param_type,
-                                (c_params[i]).param_type,
-                                current_bindings,
-                            );
-                            i += 1;
-                        };
-                        self.infer_type_bindings_persistent(p_ret, c_ret, current_bindings)
-                    },
-                    _ then bindings,
+                .FunctionType(c_params, c_ret, _) or .ForeignFunctionType(c_params, c_ret) then {
+                    if p_params.count() != c_params.count() then {
+                        return bindings;
+                    };
+                    let mutable current_bindings = bindings;
+                    let mutable i = 0;
+                    while i < p_params.count() then {
+                        current_bindings = self.infer_type_bindings_persistent(
+                            (p_params[i]).param_type,
+                            (c_params[i]).param_type,
+                            current_bindings,
+                        );
+                        i += 1;
+                    };
+                    self.infer_type_bindings_persistent(p_ret, c_ret, current_bindings)
                 },
+                _ then bindings,
+            },
             // Identity: the template's DECLARATION, not its spelling.
             // 切片变窄（`[]mutable T` 落 `[]U` 位）：只读 Slice 图样收
             // MutSlice 实参（能力收窄同 `*mutable` → `*`，单向）——元素型
@@ -1833,8 +1820,12 @@ given TypeChecker {
             .GenericStruct(p_def_id, p_args) then when normalized_concrete in {
                 .GenericStruct(c_def_id, c_args) then {
                     let same_tpl = p_def_id == c_def_id;
-                    let slice_narrow = self.slice_window_template_is(p_def_id, false) and self.slice_window_template_is(c_def_id, true);
-                    if not ((same_tpl or slice_narrow) and p_args.count() == c_args.count()) then {
+                    let slice_narrow = self.slice_window_template_is(p_def_id, false) and self.slice_window_template_is(
+                        c_def_id,
+                        true,
+                    );
+                    if not ((same_tpl or slice_narrow) and p_args.count() == c_args.count(
+                    )) then {
                         return bindings;
                     };
                     let mutable current_bindings = bindings;
@@ -1948,7 +1939,11 @@ given TypeChecker {
                 for arg_ref in args then {
                     replaced.push(self.apply_type_bindings(arg_ref, bindings));
                 };
-                Type.TraitObject(trait_def_id, replaced, self.context().is_sendable_type(t))
+                Type.TraitObject(
+                    trait_def_id,
+                    replaced,
+                    self.context().is_sendable_type(t),
+                )
             },
             _ then t,
         };
@@ -2011,8 +2006,9 @@ given TypeChecker {
                 };
                 out
             },
-            .StructureType(def_id) or .EnumType(def_id) then self.context().get_type_arguments(def_id) or else List[Type].new(
-            ),
+            .StructureType(def_id) or .EnumType(def_id) then self.context().get_type_arguments(
+                def_id,
+            ) or else List[Type].new(),
             _ then List[Type].new(),
         };
     };
@@ -2044,11 +2040,17 @@ given TypeChecker {
 
     /// 接收者模式（`Pair[K, V]` 等）与具体实参的结构合一，绑定名入表；
     /// 结构不符回 false。
-    unify_owner_pattern(self, pattern: Type, actual: Type, bindings: Dict[String, Type]): Bool = {
+    unify_owner_pattern(
+        self,
+        pattern: Type,
+        actual: Type,
+        bindings: Dict[String, Type],
+    ): Bool = {
         when pattern in {
             .GenericParameter(name) then {
                 when bindings.get(name) in {
-                    .Some(existing) then self.context().type_display_name(existing) == self.context().type_display_name(actual),
+                    .Some(existing) then self.context().type_display_name(existing) == self.context(
+                    ).type_display_name(actual),
                     .None() then {
                         bindings.insert(name, actual);
                         true
@@ -2062,16 +2064,22 @@ given TypeChecker {
                         // 图样收 MutSlice 实参（能力收窄同 `*mutable` → `*`，
                         // 单向）——接收者特化/扩展模板的 owner 图样同样放行。
                         let same_tpl = p_tpl == a_tpl;
-                        let slice_narrow = self.slice_window_template_is(p_tpl, false) and self.slice_window_template_is(a_tpl, true);
-                        if not ((same_tpl or slice_narrow) and p_args.count() == a_args.count()) then {
+                        let slice_narrow = self.slice_window_template_is(p_tpl, false) and self.slice_window_template_is(
+                            a_tpl,
+                            true,
+                        );
+                        if not ((same_tpl or slice_narrow) and p_args.count() == a_args.count(
+                        )) then {
                             return false;
                         };
-                        for pair in p_args.lazy().zip[
-                            Type,
-                            ListIterator[Type],
-                            List[Type],
-                        ](a_args) then {
-                            if not self.unify_owner_pattern(pair.first, pair.second, bindings) then {
+                        for pair in p_args.lazy().zip[Type, ListIterator[Type], List[Type]](
+                            a_args,
+                        ) then {
+                            if not self.unify_owner_pattern(
+                                pair.first,
+                                pair.second,
+                                bindings,
+                            ) then {
                                 return false;
                             };
                         };
@@ -2086,12 +2094,14 @@ given TypeChecker {
                         if p_tpl != a_tpl or p_args.count() != a_args.count() then {
                             return false;
                         };
-                        for pair in p_args.lazy().zip[
-                            Type,
-                            ListIterator[Type],
-                            List[Type],
-                        ](a_args) then {
-                            if not self.unify_owner_pattern(pair.first, pair.second, bindings) then {
+                        for pair in p_args.lazy().zip[Type, ListIterator[Type], List[Type]](
+                            a_args,
+                        ) then {
+                            if not self.unify_owner_pattern(
+                                pair.first,
+                                pair.second,
+                                bindings,
+                            ) then {
                                 return false;
                             };
                         };
@@ -2100,7 +2110,9 @@ given TypeChecker {
                     _ then false,
                 }
             },
-            _ then self.context().type_display_name(pattern) == self.context().type_display_name(actual),
+            _ then self.context().type_display_name(pattern) == self.context().type_display_name(
+                actual,
+            ),
         }
     };
 
@@ -2128,11 +2140,9 @@ given TypeChecker {
                 );
                 return Option[Symbol].None();
             };
-            for pair in template.owner_args.lazy().zip[
-                Type,
-                ListIterator[Type],
-                List[Type],
-            ](actual_type_args) then {
+            for pair in template.owner_args.lazy().zip[Type, ListIterator[Type], List[Type]](
+                actual_type_args,
+            ) then {
                 if not self.unify_owner_pattern(pair.first, pair.second, bindings) then {
                     self.push_diagnostic(
                         "Type mismatch: expected \(self.context().type_display_name(pair.first)), got \(self.context().type_display_name(pair.second))",
@@ -2142,18 +2152,17 @@ given TypeChecker {
                 };
             };
         } else {
-            if template.owner_args.is_empty() and template.type_params.count() != actual_type_args.count() then {
+            if template.owner_args.is_empty() and template.type_params.count() != actual_type_args.count(
+            ) then {
                 self.push_diagnostic(
                     "Type mismatch: expected \(template.type_params.count()) type arguments, got \(actual_type_args.count())",
                     span,
                 );
                 return Option[Symbol].None();
             };
-            for pair in template.type_params.lazy().zip[
-                Type,
-                ListIterator[Type],
-                List[Type],
-            ](actual_type_args) then {
+            for pair in template.type_params.lazy().zip[Type, ListIterator[Type], List[Type]](
+                actual_type_args,
+            ) then {
                 bindings.insert(pair.first.name, (pair.second));
             };
         };
@@ -2330,7 +2339,8 @@ given TypeChecker {
     ): Option[Symbol] = {
         let template_key = self.generic_extension_lookup_key(inner_type);
         return when template_key in {
-            .Some(key) then when self.storage.generic_templates.lookup_extension_method(self.context(), 
+            .Some(key) then when self.storage.generic_templates.lookup_extension_method(
+                self.context(),
                 key,
                 method_name,
                 Option[Int].None(),
@@ -2356,7 +2366,7 @@ given TypeChecker {
         };
     };
 
-resolve_trait_tool_method_signature(
+    resolve_trait_tool_method_signature(
         self,
         base_type: Type,
         trait_name: String,
@@ -2444,9 +2454,7 @@ resolve_trait_tool_method_signature(
             return normalized_base_type;
         };
         let inner_type = when normalized_base_type in {
-            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner)
-            or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner)
-            or .MutablePointerType(inner) or .PointerType(inner) then inner,
+            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) or .MutablePointerType(inner) or .PointerType(inner) then inner,
             _ then normalized_base_type,
         };
         let mutable receiver_param_type = self.method_param_type(method, 0) or else normalized_base_type;
@@ -2539,19 +2547,14 @@ resolve_trait_tool_method_signature(
                         self.storage.module_path,
                     ) in {
                         .Some(info) then {
-                            for pair in info.type_params.lazy().zip[
-                                Type,
-                                ListIterator[Type],
-                                List[Type],
-                            ](conformance.trait_arg_types) then {
+                            for pair in info.type_params.lazy().zip[Type, ListIterator[Type], List[Type]](
+                                conformance.trait_arg_types,
+                            ) then {
                                 let bound_trait_arg = self.apply_type_bindings(
                                     (pair.second),
                                     conformance_bindings,
                                 );
-                                bindings.insert(
-                                    (pair.first),
-                                    bound_trait_arg,
-                                );
+                                bindings.insert((pair.first), bound_trait_arg);
                             };
                         },
                         .None() then {},
@@ -2587,8 +2590,7 @@ resolve_trait_tool_method_signature(
             self.infer_type_bindings(self_param_type, receiver_type, bindings);
         };
         let concrete_self = when receiver_type in {
-            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner)
-            or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
+            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
             _ then receiver_type,
         };
         bindings.insert("Self", concrete_self);
@@ -2692,7 +2694,10 @@ resolve_trait_tool_method_signature(
                     );
                 };
                 let replaced_ret = self.replace_type_occurrence(ret, pattern, replacement);
-                Type.ForeignFunctionType(types_to_param_entries(replaced_params), replaced_ret)
+                Type.ForeignFunctionType(
+                    types_to_param_entries(replaced_params),
+                    replaced_ret,
+                )
             },
             _ then t,
         };
@@ -2706,8 +2711,7 @@ resolve_trait_tool_method_signature(
         let mutable self_param_type = self.method_param_type(method, 0) or else Type.Unknown(
         );
         let concrete_self_type = when receiver_type in {
-            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner)
-            or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
+            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
             _ then receiver_type,
         };
         // Only infer type bindings from self if parameter 0 is actually a self parameter
@@ -2715,8 +2719,7 @@ resolve_trait_tool_method_signature(
         // constructors (e.g., Random[DefaultRandomSource].new(rng)), parameter 0 is NOT self.
         let is_self_param = when self_param_type in {
             .GenericParameter(_) then true,
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-            or .MutableBorrowedReferenceType(inner) then when inner in {
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) then when inner in {
                 .GenericParameter(_) then true,
                 _ then self.same_expr_type(inner, concrete_self_type) or self.type_matches_expected_pattern(
                     concrete_self_type,
@@ -2798,8 +2801,7 @@ resolve_trait_tool_method_signature(
         // carries none of the referent's conformances. Peeling here is what let
         // `for x in <a ?List[Int]>` find `iterator` behind the handle.
         let normalized_receiver = when receiver_type in {
-            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner)
-            or .BorrowedReferenceType(inner) then inner,
+            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .BorrowedReferenceType(inner) then inner,
             _ then receiver_type,
         };
         // Use the type-keyed index for O(1) lookup instead of O(N) scan
@@ -2855,11 +2857,9 @@ resolve_trait_tool_method_signature(
                 self.storage.module_path,
             ) in {
                 .Some(info) then {
-                    for pair in info.type_params.lazy().zip[
-                        Type,
-                        ListIterator[Type],
-                        List[Type],
-                    ](template.trait_arg_types) then {
+                    for pair in info.type_params.lazy().zip[Type, ListIterator[Type], List[Type]](
+                        template.trait_arg_types,
+                    ) then {
                         let mutable arg_type = self.apply_type_bindings(
                             (pair.second),
                             bindings,
@@ -2937,9 +2937,7 @@ resolve_trait_tool_method_signature(
 
             // The bound carries the trait's DECLARATION; the walk is by
             // identity, never by the spelling's bare index.
-            when self.storage.trait_registry.flatten_methods_for_def(
-                bound_trait_def_id,
-            ) in {
+            when self.storage.trait_registry.flatten_methods_for_def(bound_trait_def_id) in {
                 .Ok(methods) then {
                     when methods.get(method_name) in {
                         .Some(member) then {
@@ -3042,8 +3040,7 @@ resolve_trait_tool_method_signature(
         // Same no-peel rule as `resolve_conformance_method_signature`: a weak
         // handle has none of the referent's conformances.
         let normalized_receiver = when receiver_type in {
-            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner)
-            or .BorrowedReferenceType(inner) then inner,
+            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .BorrowedReferenceType(inner) then inner,
             _ then receiver_type,
         };
         let key = self.conformance_template_key(normalized_receiver);
@@ -3077,7 +3074,8 @@ resolve_trait_tool_method_signature(
                 continue;
             };
             // Keyed by the trait's DECLARATION, not its spelling.
-            let template_opt = self.storage.generic_templates.lookup_extension_method(self.context(), 
+            let template_opt = self.storage.generic_templates.lookup_extension_method(
+                self.context(),
                 MethodOwner.Decl(conformance.trait_def_id),
                 method_name,
                 Option[Int].None(),
@@ -3103,11 +3101,9 @@ resolve_trait_tool_method_signature(
                 self.storage.module_path,
             ) in {
                 .Some(info) then {
-                    for pair in info.type_params.lazy().zip[
-                        Type,
-                        ListIterator[Type],
-                        List[Type],
-                    ](conformance.trait_arg_types) then {
+                    for pair in info.type_params.lazy().zip[Type, ListIterator[Type], List[Type]](
+                        conformance.trait_arg_types,
+                    ) then {
                         let bound_trait_arg = self.apply_type_bindings(
                             (pair.second),
                             conformance_bindings,
@@ -3119,10 +3115,7 @@ resolve_trait_tool_method_signature(
                         // `fn (T) -> Bool` still holds a bare `T` here and only the
                         // conformance's arguments can close it. Without this,
                         // `list.iterator().filter((x) -> ...)` cannot infer `x`.
-                        checked_bindings.insert(
-                            (pair.first),
-                            bound_trait_arg,
-                        );
+                        checked_bindings.insert((pair.first), bound_trait_arg);
                     };
                 },
                 .None() then {},
@@ -3217,8 +3210,7 @@ resolve_trait_tool_method_signature(
         method_name: String,
     ): Option[Symbol] = {
         let normalized_receiver = when receiver_type in {
-            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner)
-            or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
+            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
             _ then receiver_type,
         };
         // Use the type-keyed index for O(1) lookup instead of O(N) scan
@@ -3243,11 +3235,9 @@ resolve_trait_tool_method_signature(
             let mutable method_bindings = bindings;
             when self.storage.trait_registry.get_by_def_id(trait_def_id) in {
                 .Some(info) then {
-                    for pair in info.type_params.lazy().zip[
-                        Type,
-                        ListIterator[Type],
-                        List[Type],
-                    ](template.trait_arg_types) then {
+                    for pair in info.type_params.lazy().zip[Type, ListIterator[Type], List[Type]](
+                        template.trait_arg_types,
+                    ) then {
                         let mutable arg_type = self.apply_type_bindings(
                             (pair.second),
                             bindings,
@@ -3360,8 +3350,7 @@ resolve_trait_tool_method_signature(
 
     apply_trait_self_binding(self, t: Type, receiver_type: Type): Type = {
         let concrete_receiver = when receiver_type in {
-            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner)
-            or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
+            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
             _ then receiver_type,
         };
         let mutable bindings = Dict[String, Type].new();
@@ -3374,8 +3363,7 @@ resolve_trait_tool_method_signature(
     /// Numeric (which declares [Self]Add), this resolves R -> Self and Self -> receiver_type.
     resolve_trait_member_type(self, t: Type, receiver_type: Type): Type = {
         let concrete_receiver = when receiver_type in {
-            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner)
-            or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
+            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
             _ then receiver_type,
         };
         // Build bindings from Self + any ancestor trait type params currently in scope
@@ -3402,8 +3390,7 @@ resolve_trait_tool_method_signature(
         receiver_type: Type,
     ): Dict[String, Type] = {
         let concrete_receiver = when receiver_type in {
-            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner)
-            or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
+            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
             _ then receiver_type,
         };
         let mutable bindings = Dict[String, Type].new();
@@ -3412,8 +3399,7 @@ resolve_trait_tool_method_signature(
         // If receiver is a GenericParameter, extract constraint type args for this trait
         // to populate bindings. e.g. [R Iterator[T]] → Element -> T
         let receiver_inner = when receiver_type in {
-            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner)
-            or .BorrowedReferenceType(inner) then inner,
+            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .BorrowedReferenceType(inner) then inner,
             _ then receiver_type,
         };
         when receiver_inner in {
@@ -3427,11 +3413,9 @@ resolve_trait_tool_method_signature(
                                     trait_def_id,
                                 ) in {
                                     .Some(info) then {
-                                        for pair in info.type_params.lazy().zip[
-                                            Type,
-                                            ListIterator[Type],
-                                            List[Type],
-                                        ](constraint.type_args) then {
+                                        for pair in info.type_params.lazy().zip[Type, ListIterator[Type], List[Type]](
+                                            constraint.type_args,
+                                        ) then {
                                             let param_name = pair.first;
                                             if not bindings.contains_key(param_name) then {
                                                 bindings.insert(
@@ -3456,11 +3440,9 @@ resolve_trait_tool_method_signature(
             .TraitObject(receiver_trait_def_id, receiver_trait_args, _) then {
                 when self.storage.trait_registry.get_by_def_id(receiver_trait_def_id) in {
                     .Some(info) then {
-                        for pair in info.type_params.lazy().zip[
-                            Type,
-                            ListIterator[Type],
-                            List[Type],
-                        ](receiver_trait_args) then {
+                        for pair in info.type_params.lazy().zip[Type, ListIterator[Type], List[Type]](
+                            receiver_trait_args,
+                        ) then {
                             let param_name = pair.first;
                             if not bindings.contains_key(param_name) then {
                                 bindings.insert(param_name, (pair.second));
@@ -3532,11 +3514,9 @@ resolve_trait_tool_method_signature(
                             for entry in collected then {
                                 parent_bindings.insert(entry.first, entry.second);
                             };
-                            for pair in parent_info.type_params.lazy().zip[
-                                TypeNode,
-                                ListIterator[TypeNode],
-                                List[TypeNode],
-                            ](parent.type_arg_nodes) then {
+                            for pair in parent_info.type_params.lazy().zip[TypeNode, ListIterator[TypeNode], List[TypeNode]](
+                                parent.type_arg_nodes,
+                            ) then {
                                 let param_name = pair.first;
                                 let resolved_arg = self.resolve_type_with_bindings(
                                     (pair.second),
@@ -3669,8 +3649,7 @@ resolve_trait_tool_method_signature(
                 };
             },
             .ReferenceType(inner) then self.collect_ancestor_bindings(inner, bindings),
-            .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-            or .MutableBorrowedReferenceType(inner) then self.collect_ancestor_bindings(
+            .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) then self.collect_ancestor_bindings(
                 inner,
                 bindings,
             ),
@@ -3720,8 +3699,7 @@ resolve_trait_tool_method_signature(
         receiver_type: Type,
     ): Type = {
         let concrete_receiver = when receiver_type in {
-            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner)
-            or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
+            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
             _ then receiver_type,
         };
         return when t in {
@@ -3876,28 +3854,30 @@ resolve_trait_tool_method_signature(
             let canonical_base = self.canonicalize_alias_type(base_type);
             let strong_type = when canonical_base in {
                 .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then {
-                    let std_weak = self.context().std_type_def_id("Weak") or else def_id_invalid();
+                    let std_weak = self.context().std_type_def_id("Weak") or else def_id_invalid(
+                    );
                     let strong_inner = when inner in {
-                        .GenericStruct(template_def_id, args) then
-                            if std_weak.is_valid() and template_def_id == std_weak and args.count() == 1
-                                then args[0]
-                                else inner,
+                        .GenericStruct(template_def_id, args) then if std_weak.is_valid() and template_def_id == std_weak and args.count(
+                        ) == 1 then args[0] else inner,
                         _ then inner,
                     };
                     Option[Type].Some(strong_inner)
                 },
                 .GenericStruct(template_def_id, args) then {
-                    let std_weak = self.context().std_type_def_id("Weak") or else def_id_invalid();
-                    if std_weak.is_valid() and template_def_id == std_weak and args.count() == 1
-                        then Option[Type].Some(args[0])
-                        else Option[Type].None()
+                    let std_weak = self.context().std_type_def_id("Weak") or else def_id_invalid(
+                    );
+                    if std_weak.is_valid() and template_def_id == std_weak and args.count(
+                    ) == 1 then Option[Type].Some(args[0]) else Option[Type].None()
                 },
                 .StructureType(def_id) or .EnumType(def_id) then {
-                    let std_weak = self.context().std_type_def_id("Weak") or else def_id_invalid();
+                    let std_weak = self.context().std_type_def_id("Weak") or else def_id_invalid(
+                    );
                     let template_def_id = self.context().get_template_def_id(def_id);
                     if std_weak.is_valid() and template_def_id == std_weak then {
                         when self.context().get_type_arguments(def_id) in {
-                            .Some(args) then if args.count() == 1 then Option[Type].Some(args[0]) else Option[Type].None(),
+                            .Some(args) then if args.count() == 1 then Option[Type].Some(
+                                args[0],
+                            ) else Option[Type].None(),
                             .None() then Option[Type].None(),
                         }
                     } else Option[Type].None()
@@ -3949,10 +3929,7 @@ resolve_trait_tool_method_signature(
     /// 方法——静态名借实例访问是 "Member not found"（种子的实例查找同规则）。
     /// 谓词问的是定义期戳的参数名（符号的 def_id 一路保留，重绑类型不换；
     /// 物化副本经 get_original_def_id 回到声明的戳）。
-    method_symbol_is_receiver_style(
-        self,
-        method: Symbol,
-    ): Bool = {
+    method_symbol_is_receiver_style(self, method: Symbol): Bool = {
         let mutable param_specs = self.context().get_param_specs(method.def_id);
         if param_specs is .None() then {
             param_specs = when self.context().get_original_def_id(method.def_id) in {
@@ -4007,7 +3984,8 @@ resolve_trait_tool_method_signature(
         return when template_key in {
             .Some(key) then {
                 let actual_type_args = self.receiver_type_args(receiver_type);
-                when self.storage.generic_templates.lookup_extension_method(self.context(), 
+                when self.storage.generic_templates.lookup_extension_method(
+                    self.context(),
                     key,
                     method_name,
                     Option[Int].None(),
@@ -4023,15 +4001,10 @@ resolve_trait_tool_method_signature(
                             // conformance's trait arguments are already baked into
                             // `checked_*`, so they must not be bound a second time.
                             let mutable checked_bindings = Dict[String, Type].new();
-                            for pair in template.type_params.lazy().zip[
-                                Type,
-                                ListIterator[Type],
-                                List[Type],
-                            ](actual_type_args) then {
-                                checked_bindings.insert(
-                                    pair.first.name,
-                                    (pair.second),
-                                );
+                            for pair in template.type_params.lazy().zip[Type, ListIterator[Type], List[Type]](
+                                actual_type_args,
+                            ) then {
+                                checked_bindings.insert(pair.first.name, (pair.second));
                             };
                             for mtp in template.method.type_params then {
                                 if not checked_bindings.contains_key(mtp.name) then {
@@ -4198,9 +4171,7 @@ resolve_trait_tool_method_signature(
                     ordered.push(name);
                 };
             },
-            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner)
-            or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner)
-            or .MutablePointerType(inner) or .PointerType(inner) then self.collect_unbound_method_generic_param_names(
+            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) or .MutablePointerType(inner) or .PointerType(inner) then self.collect_unbound_method_generic_param_names(
                 inner,
                 receiver_bindings,
                 ordered,
@@ -4347,7 +4318,8 @@ resolve_trait_tool_method_signature(
                                         );
                                         let mutable before = bindings.count();
                                         let mutable i = 0;
-                                        while i < required_nodes.count() and i < tpl.trait_arg_types.count() then {
+                                        while i < required_nodes.count() and i < tpl.trait_arg_types.count(
+                                        ) then {
                                             // The constraint's argument is read as a PARAM NAME when it
                                             // is one; resolving it as a type would report
                                             // `Undefined type` for a parameter the call has not bound.
@@ -4358,9 +4330,13 @@ resolve_trait_tool_method_signature(
                                                             tpl.trait_arg_types[i],
                                                             owner,
                                                         );
-                                                        if not self.contains_generic_parameter(instantiated) then {
+                                                        if not self.contains_generic_parameter(
+                                                            instantiated,
+                                                        ) then {
                                                             self.infer_type_bindings(
-                                                                Type.GenericParameter(name),
+                                                                Type.GenericParameter(
+                                                                    name,
+                                                                ),
                                                                 instantiated,
                                                                 bindings,
                                                             );
@@ -4414,25 +4390,20 @@ resolve_trait_tool_method_signature(
         // `S2` ate `U`'s argument, `U` ate `R2`'s, and the constraint check
         // then tested the wrong pair. The walk only stands in when a method
         // has no recorded declaration list.
-        let declared = self.storage.method_type_params.get(method.def_id) or else List[
-            TypeParameterDecl,
-        ].new();
+        let declared = self.storage.method_type_params.get(method.def_id) or else List[TypeParameterDecl].new(
+        );
         if not declared.is_empty() then {
-            for pair in declared.lazy().zip[
-                Type,
-                ListIterator[Type],
-                List[Type],
-            ](method_type_args) then {
+            for pair in declared.lazy().zip[Type, ListIterator[Type], List[Type]](
+                method_type_args,
+            ) then {
                 bindings.insert(pair.first.name, pair.second);
             };
             return bindings;
         };
         self.collect_method_generic_param_names(method, bindings, ordered, seen);
-        for pair in ordered.lazy().zip[
-            Type,
-            ListIterator[Type],
-            List[Type],
-        ](method_type_args) then {
+        for pair in ordered.lazy().zip[Type, ListIterator[Type], List[Type]](
+            method_type_args,
+        ) then {
             bindings.insert((pair.first), (pair.second));
         };
         return bindings;
@@ -4458,9 +4429,8 @@ resolve_trait_tool_method_signature(
             self.infer_type_bindings(param_type, args[arg_i].expr_type, bindings);
             arg_i += 1;
         };
-        let declared_params = self.storage.method_type_params.get(method.def_id) or else List[
-            TypeParameterDecl,
-        ].new();
+        let declared_params = self.storage.method_type_params.get(method.def_id) or else List[TypeParameterDecl].new(
+        );
         self.bind_type_params_from_constraints(declared_params, bindings);
         return bindings;
     };
@@ -4470,9 +4440,8 @@ resolve_trait_tool_method_signature(
         method: Symbol,
         bindings: Dict[String, Type],
     ): Void = {
-        let declared = self.storage.method_type_params.get(method.def_id) or else List[
-            TypeParameterDecl
-        ].new();
+        let declared = self.storage.method_type_params.get(method.def_id) or else List[TypeParameterDecl].new(
+        );
         for parameter in declared then {
             let inferable_from_callback_return = self.method_generic_parameter_in_callback_return(
                 method,
@@ -4489,8 +4458,7 @@ resolve_trait_tool_method_signature(
                 },
                 .None() then true,
             };
-            if needs_binding and inferable_from_callback_parameter
-                and not inferable_from_callback_return then {
+            if needs_binding and inferable_from_callback_parameter and not inferable_from_callback_return then {
                 bindings.insert(
                     parameter.name,
                     Type.TypeVar(
@@ -4554,15 +4522,11 @@ resolve_trait_tool_method_signature(
     type_contains_generic_parameter_name(self, t: Type, name: String): Bool = {
         return when t in {
             .GenericParameter(actual) then actual == name,
-            .ReferenceType(inner) or .MutableReferenceType(inner)
-            or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner)
-            or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner)
-            or .PointerType(inner) or .MutablePointerType(inner) then self.type_contains_generic_parameter_name(
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then self.type_contains_generic_parameter_name(
                 inner,
                 name,
             ),
-            .GenericStruct(_, args) or .GenericEnum(_, args)
-            or .TraitObject(_, args, _) then {
+            .GenericStruct(_, args) or .GenericEnum(_, args) or .TraitObject(_, args, _) then {
                 for arg in args then {
                     if self.type_contains_generic_parameter_name(arg, name) then {
                         return true;
@@ -4572,10 +4536,7 @@ resolve_trait_tool_method_signature(
             },
             .FunctionType(params, return_type, _) or .ForeignFunctionType(params, return_type) then {
                 for param in params then {
-                    if self.type_contains_generic_parameter_name(
-                        param.param_type,
-                        name,
-                    ) then {
+                    if self.type_contains_generic_parameter_name(param.param_type, name) then {
                         return true;
                     };
                 };
@@ -4585,10 +4546,7 @@ resolve_trait_tool_method_signature(
         };
     };
 
-    resolve_inference_bindings(
-        self,
-        bindings: Dict[String, Type],
-    ): Void = {
+    resolve_inference_bindings(self, bindings: Dict[String, Type]): Void = {
         let mutable resolved = List[Pair[String, Type]].new();
         for entry in bindings then {
             resolved.push(
@@ -4656,14 +4614,9 @@ resolve_trait_tool_method_signature(
                         args.push(arg);
                     };
                 };
-                if self.is_std_type(
-                    Type.StructureType(struct_template.def_id),
-                    "Weak",
-                ) and not args.is_empty() then {
-                    return self.resolve_weak_reference_type(
-                        args[0],
-                        unknown_span(),
-                    );
+                if self.is_std_type(Type.StructureType(struct_template.def_id), "Weak") and not args.is_empty(
+                ) then {
+                    return self.resolve_weak_reference_type(args[0], unknown_span());
                 };
                 return Type.GenericStruct(struct_template.def_id, args);
             },
@@ -4774,11 +4727,9 @@ resolve_trait_tool_method_signature(
         let mutable seen = Set[String].new();
         self.collect_static_generic_param_names(method, bindings, ordered, seen);
 
-        for pair in ordered.lazy().zip[
-            Type,
-            ListIterator[Type],
-            List[Type],
-        ](method_type_args) then {
+        for pair in ordered.lazy().zip[Type, ListIterator[Type], List[Type]](
+            method_type_args,
+        ) then {
             bindings.insert((pair.first), (pair.second));
         };
 
@@ -4834,12 +4785,10 @@ resolve_trait_tool_method_signature(
         // method's DECLARED type parameters, so it must be in declaration
         // order -- the walk order (`S2` before the return type's `U`) shuffles
         // every slot.
-        let declared = self.storage.method_type_params.get(method.def_id) or else List[
-            TypeParameterDecl,
-        ].new();
-        let names = if declared.is_empty() then ordered else declared.lazy().map(
-            (d) => d.name,
-        ).to_list();
+        let declared = self.storage.method_type_params.get(method.def_id) or else List[TypeParameterDecl].new(
+        );
+        let names = if declared.is_empty() then ordered
+        else declared.lazy().map((d) => d.name).to_list();
         let mutable resolved = List[Type].new();
         for name in names then {
             when bindings.get(name) in {
@@ -4883,11 +4832,9 @@ resolve_trait_tool_method_signature(
         self.collect_static_generic_param_names(method, bound_names, ordered, seen);
 
         let mutable bindings = Dict[String, Type].new();
-        for pair in ordered.lazy().zip[
-            Type,
-            ListIterator[Type],
-            List[Type],
-        ](method_type_args) then {
+        for pair in ordered.lazy().zip[Type, ListIterator[Type], List[Type]](
+            method_type_args,
+        ) then {
             bindings.insert((pair.first), (pair.second));
         };
 
@@ -4963,12 +4910,10 @@ resolve_trait_tool_method_signature(
         // method's DECLARED type parameters, so it must be in declaration
         // order -- the walk order (`S2` before the return type's `U`) shuffles
         // every slot.
-        let declared = self.storage.method_type_params.get(method.def_id) or else List[
-            TypeParameterDecl,
-        ].new();
-        let names = if declared.is_empty() then ordered else declared.lazy().map(
-            (d) => d.name,
-        ).to_list();
+        let declared = self.storage.method_type_params.get(method.def_id) or else List[TypeParameterDecl].new(
+        );
+        let names = if declared.is_empty() then ordered
+        else declared.lazy().map((d) => d.name).to_list();
         let mutable resolved = List[Type].new();
         for name in names then {
             when bindings.get(name) in {
@@ -5106,12 +5051,10 @@ resolve_trait_tool_method_signature(
         // method's DECLARED type parameters, so it must be in declaration
         // order -- the walk order (`S2` before the return type's `U`) shuffles
         // every slot.
-        let declared = self.storage.method_type_params.get(method.def_id) or else List[
-            TypeParameterDecl,
-        ].new();
-        let names = if declared.is_empty() then ordered else declared.lazy().map(
-            (d) => d.name,
-        ).to_list();
+        let declared = self.storage.method_type_params.get(method.def_id) or else List[TypeParameterDecl].new(
+        );
+        let names = if declared.is_empty() then ordered
+        else declared.lazy().map((d) => d.name).to_list();
         let mutable resolved = List[Type].new();
         for name in names then {
             when bindings.get(name) in {
@@ -5166,8 +5109,7 @@ resolve_trait_tool_method_signature(
             return concrete_return_type;
         };
         let concrete_self_type = when receiver_type in {
-            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner)
-            or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
+            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
             _ then receiver_type,
         };
         bindings.insert("Self", concrete_self_type);
@@ -5217,8 +5159,7 @@ resolve_trait_tool_method_signature(
         // lower to a payload access through a `__koral_WeakRef`. References peel
         // because they are aliases of the referent; a weak handle is not.
         let inner_type = when normalized_base_type in {
-            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner)
-            or .BorrowedReferenceType(inner) then inner,
+            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .BorrowedReferenceType(inner) then inner,
             _ then normalized_base_type,
         };
 
@@ -5288,7 +5229,9 @@ resolve_trait_tool_method_signature(
                 if self.lookup_trait_method_signature(trait_def_id, method_name) is .Some(raw_method) then {
                     // 窄导入诊断（同 resolve_trait_registry_method_signature）：
                     // 这条回退物化的也是需求签名。
-                    self.check_signature_named_uses("trait#\(trait_def_id.id)#\(method_name)");
+                    self.check_signature_named_uses(
+                        "trait#\(trait_def_id.id)#\(method_name)",
+                    );
                     return Option[Symbol].Some(raw_method);
                 };
             },
@@ -5308,11 +5251,7 @@ resolve_trait_tool_method_signature(
         // no-overlap rule), so the ordering never picks between same-named
         // contenders.
         let receiver_args = self.context().method_owner_and_args(inner_type).second;
-        if self.lookup_instance_method_signature(
-            type_key,
-            method_name,
-            receiver_args,
-        ) is .Some(raw_method) and self.instance_method_face_allows(
+        if self.lookup_instance_method_signature(type_key, method_name, receiver_args) is .Some(raw_method) and self.instance_method_face_allows(
             type_key,
             method_name,
             receiver_args,
@@ -5480,7 +5419,7 @@ resolve_trait_tool_method_signature(
         return self.resolve_method_signature_unchecked(
             base_type,
             method_name,
-            unknown_span(),
+            self.storage.current_span,
         );
     };
 
@@ -5580,10 +5519,7 @@ resolve_trait_tool_method_signature(
                 for param in member.params.lazy().skip(1) then {
                     out.push(
                         self.concretize_default_literal_type(
-                            self.apply_type_bindings(
-                                param.param_type,
-                                bindings,
-                            ),
+                            self.apply_type_bindings(param.param_type, bindings),
                         ),
                     );
                 };
@@ -5870,11 +5806,9 @@ resolve_trait_tool_method_signature(
 
         when self.storage.generic_templates.lookup_struct(type_name) in {
             .Some(struct_template) then {
-                for pair in struct_template.type_parameters.lazy().zip[
-                    Type,
-                    ListIterator[Type],
-                    List[Type],
-                ](type_args) then {
+                for pair in struct_template.type_parameters.lazy().zip[Type, ListIterator[Type], List[Type]](
+                    type_args,
+                ) then {
                     let tp = pair.first;
                     bindings.insert(tp.name, (pair.second));
                 };
@@ -5882,11 +5816,9 @@ resolve_trait_tool_method_signature(
             .None() then {
                 when self.storage.generic_templates.lookup_enum(type_name) in {
                     .Some(enum_template) then {
-                        for pair in enum_template.type_parameters.lazy().zip[
-                            Type,
-                            ListIterator[Type],
-                            List[Type],
-                        ](type_args) then {
+                        for pair in enum_template.type_parameters.lazy().zip[Type, ListIterator[Type], List[Type]](
+                            type_args,
+                        ) then {
                             let tp = pair.first;
                             bindings.insert(tp.name, (pair.second));
                         };
@@ -5933,11 +5865,9 @@ resolve_trait_tool_method_signature(
 
         when self.storage.generic_templates.lookup_struct(type_name) in {
             .Some(struct_template) then {
-                for pair in struct_template.type_parameters.lazy().zip[
-                    Type,
-                    ListIterator[Type],
-                    List[Type],
-                ](type_args) then {
+                for pair in struct_template.type_parameters.lazy().zip[Type, ListIterator[Type], List[Type]](
+                    type_args,
+                ) then {
                     let tp = pair.first;
                     bindings.insert(tp.name, (pair.second));
                 };
@@ -5945,11 +5875,9 @@ resolve_trait_tool_method_signature(
             .None() then {
                 when self.storage.generic_templates.lookup_enum(type_name) in {
                     .Some(enum_template) then {
-                        for pair in enum_template.type_parameters.lazy().zip[
-                            Type,
-                            ListIterator[Type],
-                            List[Type],
-                        ](type_args) then {
+                        for pair in enum_template.type_parameters.lazy().zip[Type, ListIterator[Type], List[Type]](
+                            type_args,
+                        ) then {
                             let tp = pair.first;
                             bindings.insert(tp.name, (pair.second));
                         };
@@ -6225,8 +6153,7 @@ resolve_trait_tool_method_signature(
 
     struct_constructor_param_types(self, constructor_type: Type): List[Type] = {
         let inner_type = when constructor_type in {
-            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner)
-            or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
+            .MutableReferenceType(inner) or .ReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .BorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
             _ then constructor_type,
         };
 
@@ -6254,11 +6181,9 @@ resolve_trait_tool_method_signature(
                         // 窄导入诊断（泛型构造字段物化位，同 constructor_direct_param_types）。
                         self.check_signature_named_uses("struct#\(template_def_id.id)");
                         let mutable bindings = Dict[String, Type].new();
-                        for pair in struct_template.type_parameters.lazy().zip[
-                            Type,
-                            ListIterator[Type],
-                            List[Type],
-                        ](args) then {
+                        for pair in struct_template.type_parameters.lazy().zip[Type, ListIterator[Type], List[Type]](
+                            args,
+                        ) then {
                             let tp = pair.first;
                             bindings.insert(tp.name, (pair.second));
                         };

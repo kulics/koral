@@ -31,13 +31,19 @@ using "./mono_expr_substitution.koral";
 // Represents a successfully instantiated generic function.
 // mangled_name is the unique C-level symbol name (e.g. "identity_Int").
 // function_type is the concrete function type after type substitution.
-public type InstantiatedFunction(protected mangled_name: String, protected function_type: Type);
+public type InstantiatedFunction(
+    protected mangled_name: String,
+    protected function_type: Type,
+);
 
 // ── ConcreteMethodEntry ───────────────────────────────────────────────────────
 
 // An entry in the concrete extension-method table for a given type.
 // trait_conformance is Some(trait_name) when this method satisfies a trait.
-public type ConcreteMethodEntry(protected symbol: Symbol, protected trait_conformance: Option[String]);
+public type ConcreteMethodEntry(
+    protected symbol: Symbol,
+    protected trait_conformance: Option[String],
+);
 
 public type ConcreteCallableInfo(
     protected def_id: DefId,
@@ -150,9 +156,7 @@ let mono_type_nesting_depth(t: Type): Int = {
             grows = true;
             max_child = mono_type_nesting_depth(inner);
         },
-        .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-        or .MutableBorrowedReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner)
-        or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then {
+        .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then {
             return mono_type_nesting_depth(inner);
         },
         _ then {},
@@ -259,8 +263,10 @@ let mono_type_simple_name(context: CompilerContext, t: Type): String = {
         .GenericStruct(template_def_id, _) then def_id_spelling(template_def_id),
         // Display: the spelling comes from the declaration.
         .GenericEnum(template_def_id, _) then def_id_spelling(template_def_id),
-        .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-        or .MutableBorrowedReferenceType(inner) then mono_type_simple_name(context, inner),
+        .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) then mono_type_simple_name(
+            context,
+            inner,
+        ),
         .PointerType(_) then "Ptr",
         .MutablePointerType(_) then "MutPtr",
         .WeakReferenceType(_) then "WeakRef",
@@ -555,26 +561,21 @@ given MonomorphizedProgram {
     /// `logical_name` 为名的 concrete callable，按声明 id 排序——表的哈希
     /// 序不得决定查找命中谁、也不得决定 fixpoint 发现实例的先后（逐进程的
     /// 表种子会把两者都变成随机量）。
-    public callables_named(
-        self,
-        name: String,
-    ): List[Pair[DefId, ConcreteCallableInfo]] = {
+    public callables_named(self, name: String): List[Pair[DefId, ConcreteCallableInfo]] = {
         if self.callables_by_name_count != self.concrete_callables_by_def_id.count() then {
             let mutable rebuilt = Dict[String, List[Pair[DefId, ConcreteCallableInfo]]].new(
             );
             for entry in self.concrete_callables_by_def_id.iterator() then {
-                let mutable bucket = rebuilt.get(entry.second.logical_name) or else List[
-                    Pair[DefId, ConcreteCallableInfo],
-                ].new();
+                let mutable bucket = rebuilt.get(entry.second.logical_name) or else List[Pair[DefId, ConcreteCallableInfo]].new(
+                );
                 bucket.push(entry);
                 rebuilt.insert(entry.second.logical_name, bucket);
             };
             self.callables_by_name = rebuilt;
             self.callables_by_name_count = self.concrete_callables_by_def_id.count();
         };
-        let bucket = self.callables_by_name.get(name) or else List[
-            Pair[DefId, ConcreteCallableInfo],
-        ].new();
+        let bucket = self.callables_by_name.get(name) or else List[Pair[DefId, ConcreteCallableInfo]].new(
+        );
         bucket.sort_by((entry) => entry.first.id);
         return bucket;
     };
@@ -763,12 +764,8 @@ public type mutable Monomorphizer(protected mutable storage: MonomorphizerStorag
 private let is_non_generic_decl(decl: TypedDecl): Bool = {
     return when decl in {
         .UsingDecl(_, _, _) then false,
-        .ForeignFunctionDecl(_, _, _, _, _, _, _) or .ForeignTypeDecl(_, _, _, _, _)
-        or .ForeignLetDecl(_, _, _, _, _, _, _) or .LetDecl(_, _, _, _, _, _, _)
-        or .FunctionDecl(_, _, _, _, _, _, _) or .TypeStructDecl(_, _, _, _, _)
-        or .TypeEnumDecl(_, _, _, _, _, _) then true,
-        .GivenDecl(target_type, members, _) or .GivenTraitDecl(target_type, _, _, members, _, _)
-        or .IntrinsicGivenDecl(target_type, members, _) then {
+        .ForeignFunctionDecl(_, _, _, _, _, _, _) or .ForeignTypeDecl(_, _, _, _, _) or .ForeignLetDecl(_, _, _, _, _, _, _) or .LetDecl(_, _, _, _, _, _, _) or .FunctionDecl(_, _, _, _, _, _, _) or .TypeStructDecl(_, _, _, _, _) or .TypeEnumDecl(_, _, _, _, _, _) then true,
+        .GivenDecl(target_type, members, _) or .GivenTraitDecl(target_type, _, _, members, _, _) or .IntrinsicGivenDecl(target_type, members, _) then {
             let _ = members;
             not has_generic_parameter(target_type)
         },
@@ -934,10 +931,9 @@ private let mono_decl_dedup_key(mono: Monomorphizer, decl: TypedDecl): Option[St
 /// Extract the DefId from a TypedDecl node's embedded identifier, if present.
 let decl_def_id(decl: TypedDecl): Option[DefId] = {
     return when decl in {
-        .FunctionDecl(_, _, _, _, _, _, id) or .IntrinsicFunctionDecl(_, _, _, _, _, id)
-        or .ForeignFunctionDecl(_, _, _, _, _, _, id) or .LetDecl(_, _, _, _, _, _, id)
-        or .ForeignLetDecl(_, _, _, _, _, _, id) or .TypeStructDecl(_, _, _, _, id)
-        or .TypeEnumDecl(_, _, _, _, _, id) or .ForeignTypeDecl(_, _, _, _, id) then Option[DefId].Some(id.def_id),
+        .FunctionDecl(_, _, _, _, _, _, id) or .IntrinsicFunctionDecl(_, _, _, _, _, id) or .ForeignFunctionDecl(_, _, _, _, _, _, id) or .LetDecl(_, _, _, _, _, _, id) or .ForeignLetDecl(_, _, _, _, _, _, id) or .TypeStructDecl(_, _, _, _, id) or .TypeEnumDecl(_, _, _, _, _, id) or .ForeignTypeDecl(_, _, _, _, id) then Option[DefId].Some(
+            id.def_id,
+        ),
         _ then Option[DefId].None(),
     };
 };
@@ -1013,9 +1009,8 @@ given Monomorphizer {
         if name.is_empty() then {
             return;
         };
-        let mutable ids = self.storage.concrete_callable_ids_by_name.get(name) or else List[
-            DefId,
-        ].new();
+        let mutable ids = self.storage.concrete_callable_ids_by_name.get(name) or else List[DefId].new(
+        );
         if not ids.contains(def_id) then {
             ids.push(def_id);
             self.storage.concrete_callable_ids_by_name.insert(name, ids);
@@ -1178,8 +1173,8 @@ given Monomorphizer {
 
         // Copy and deduplicate instantiation requests up front to avoid
         // pathological queue growth from repeated identical requests.
-        let mutable requests = Queue[InstantiationRequest].new(capacity = 
-            input.instantiation_requests.count(),
+        let mutable requests = Queue[InstantiationRequest].new(
+            capacity = input.instantiation_requests.count(),
         );
         let mutable queued_keys = Set[InstantiationKey].new();
         for req in input.instantiation_requests then {
@@ -2592,10 +2587,7 @@ given Monomorphizer {
 
         for node_ref in self.storage.generated_nodes then {
             when node_ref in {
-                .FunctionDecl(_, _, _, _, _, _, id) or .IntrinsicFunctionDecl(_, _, _, _, _, id)
-                or .ForeignFunctionDecl(_, _, _, _, _, _, id) or .LetDecl(_, _, _, _, _, _, id)
-                or .ForeignLetDecl(_, _, _, _, _, _, id) or .TypeStructDecl(_, _, _, _, id)
-                or .TypeEnumDecl(_, _, _, _, _, id) or .ForeignTypeDecl(_, _, _, _, id) then {
+                .FunctionDecl(_, _, _, _, _, _, id) or .IntrinsicFunctionDecl(_, _, _, _, _, id) or .ForeignFunctionDecl(_, _, _, _, _, _, id) or .LetDecl(_, _, _, _, _, _, id) or .ForeignLetDecl(_, _, _, _, _, _, id) or .TypeStructDecl(_, _, _, _, id) or .TypeEnumDecl(_, _, _, _, _, id) or .ForeignTypeDecl(_, _, _, _, id) then {
                     materialized.insert(id.def_id.id);
                 },
                 .GivenDecl(target_type, members, _) then {
@@ -2868,8 +2860,7 @@ given Monomorphizer {
     private collect_codegen_foreign_def_ids(self, foreign_def_ids: Set[UInt]): Void = {
         for node_ref in self.storage.generated_nodes then {
             when node_ref in {
-                .ForeignFunctionDecl(_, _, _, _, _, _, id)
-                or .ForeignTypeDecl(_, _, _, _, id) then {
+                .ForeignFunctionDecl(_, _, _, _, _, _, id) or .ForeignTypeDecl(_, _, _, _, id) then {
                     foreign_def_ids.insert(id.def_id.id);
                 },
                 .ForeignLetDecl(_, _, _, _, _, _, id) then {
@@ -2949,10 +2940,12 @@ given Monomorphizer {
                         target_type,
                     );
                     for m_ref in members then {
-                        // Do NOT overwrite a cname already set by
-                        // `register_given_decl_method_identities` (which uses
-                        // Swift's `semanticMethodModulePath`).
-                        if self.storage.context.get_cname(m_ref.def_id) is .None() then {
+                        // Mints derived by monomorphization are final emitter
+                        // identities too, but must not keep an unowned
+                        // `List_lock` spelling. Recompose ordinary given methods
+                        // by emitted owner + method. Preserve only explicit
+                        // source C-name slots.
+                        if not self.storage.context.has_declared_cname(m_ref.def_id) then {
                             let method_name = when self.storage.receiver_method_dispatch.get(
                                 m_ref.def_id,
                             ) in {
@@ -2976,7 +2969,7 @@ given Monomorphizer {
                         target_type,
                     );
                     for m_ref in members then {
-                        if self.storage.context.get_cname(m_ref.def_id) is .None() then {
+                        if not self.storage.context.has_declared_cname(m_ref.def_id) then {
                             let method_name = when self.storage.receiver_method_dispatch.get(
                                 m_ref.def_id,
                             ) in {

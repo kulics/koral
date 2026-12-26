@@ -113,6 +113,77 @@ A structured UTS #46 domain-name conversion failure.
 type sendable IdnaError
 ```
 
+<a id="type-urlerrorkind"></a>
+### `UrlErrorKind`
+
+Stable categories for URL parsing and percent-decoding failures.
+
+```koral
+type sendable UrlErrorKind { … }
+```
+
+#### Variants
+
+##### `InvalidSyntax`
+
+```koral
+InvalidSyntax()
+```
+
+##### `InvalidScheme`
+
+```koral
+InvalidScheme()
+```
+
+##### `InvalidEscape`
+
+```koral
+InvalidEscape()
+```
+
+##### `InvalidPort`
+
+```koral
+InvalidPort()
+```
+
+##### `InvalidHost`
+
+```koral
+InvalidHost()
+```
+
+##### `InvalidIpv6`
+
+```koral
+InvalidIpv6()
+```
+
+##### `InvalidAuthority`
+
+```koral
+InvalidAuthority()
+```
+
+##### `InvalidUtf8`
+
+```koral
+InvalidUtf8()
+```
+
+##### `State`
+
+```koral
+State()
+```
+
+##### `Other`
+
+```koral
+Other()
+```
+
 <a id="type-urlerror"></a>
 ### `UrlError`
 
@@ -786,9 +857,19 @@ equals(self, other: Url): Bool
 
 Inspect URL decoding diagnostics.
 
-**Related types:** [`UrlError`](../../modules/url/README.md#type-urlerror), [`String`](../../modules/std/README.md#type-string), [`Int`](../../modules/std/README.md#type-int)
+**Related types:** [`UrlError`](../../modules/url/README.md#type-urlerror), [`UrlErrorKind`](../../modules/url/README.md#type-urlerrorkind), [`String`](../../modules/std/README.md#type-string), [`Int`](../../modules/std/README.md#type-int)
 
 #### Methods
+
+##### `kind`
+
+Return the stable URL failure category.
+
+```koral
+kind(self): UrlErrorKind
+```
+
+**Related types:** [`UrlErrorKind`](../../modules/url/README.md#type-urlerrorkind)
 
 ##### `detail`
 

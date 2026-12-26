@@ -20,6 +20,7 @@ private let expect_mime_error_position(
         .Error(error) then {
             if error is concrete: MimeError then {
                 #expect(concrete.position() == position) or return;
+                let _ = concrete.kind();
             } else {
                 return fail(what + " type");
             };
@@ -68,6 +69,26 @@ let codec_mime_extended_test(t: Test): Result[Void] = {
         7,
         "invalid utf8",
     ) or return;
+    when decode_mime_extended_value("UTF-8''%FF") in {
+        .Ok(_) then return fail("MIME invalid UTF-8 accepted"),
+        .Error(error) then {
+            if error is concrete: MimeError then {
+                #expect(concrete.kind() is .InvalidUtf8()) or return;
+            } else {
+                return fail("MIME invalid UTF-8 lost concrete type");
+            };
+        },
+    };
+    when encode_mime_extended_value("x", charset = "X?UNKNOWN") in {
+        .Ok(_) then return fail("MIME invalid charset accepted"),
+        .Error(error) then {
+            if error is concrete: MimeError then {
+                #expect(concrete.kind() is .InvalidCharset()) or return;
+            } else {
+                return fail("MIME invalid charset lost concrete type");
+            };
+        },
+    };
     #expect(encode_mime_extended_value("€", charset = "US-ASCII").is_error()) or return;
     #expect(encode_mime_extended_value("x", language = "en--us").is_error()) or return;
 
@@ -280,6 +301,7 @@ let codec_mime_multipart_test(t: Test): Result[Void] = {
         .Error(error) then {
             if error is concrete: MimeError then {
                 #expect(concrete.position() == missing_text.count()) or return;
+                #expect(concrete.kind() is .Syntax()) or return;
             } else {
                 #expect(false) or return;
             };
@@ -302,6 +324,7 @@ let codec_mime_multipart_test(t: Test): Result[Void] = {
         .Error(error) then {
             if error is concrete: MimeError then {
                 #expect(concrete.position() > 0) or return;
+                #expect(concrete.kind() is .Syntax()) or return;
             } else {
                 #expect(false) or return;
             };
@@ -317,6 +340,7 @@ let codec_mime_multipart_test(t: Test): Result[Void] = {
         .Error(error) then {
             if error is concrete: MimeError then {
                 #expect(concrete.position() == 14) or return;
+                #expect(concrete.kind() is .Syntax()) or return;
             } else {
                 #expect(false) or return;
             };
@@ -373,6 +397,7 @@ let codec_mime_multipart_test(t: Test): Result[Void] = {
         .Error(error) then {
             if error is concrete: MimeError then {
                 #expect(concrete.position() == 0) or return;
+                #expect(concrete.kind() is .InvalidBoundary()) or return;
             } else {
                 #expect(false) or return;
             };
@@ -386,6 +411,7 @@ let codec_mime_multipart_test(t: Test): Result[Void] = {
         .Error(error) then {
             if error is concrete: MimeError then {
                 #expect(concrete.position() == 0) or return;
+                #expect(concrete.kind() is .InvalidBoundary()) or return;
             } else {
                 #expect(false) or return;
             };
@@ -587,6 +613,26 @@ let codec_url_full_test(t: Test): Result[Void] = {
     expect_url_error(Url.parse("http://[2001:db8::1"), "unterminated IPv6") or return;
     expect_url_error(Url.parse("http://example.com/a b"), "raw space") or return;
     expect_url_error(Url.parse("http://user%FF@example.com/"), "invalid userinfo UTF-8") or return;
+    when Url.parse("1http://example.com") in {
+        .Ok(_) then return fail("URL invalid scheme accepted"),
+        .Error(error) then {
+            if error is concrete: UrlError then {
+                #expect(concrete.kind() is .InvalidScheme()) or return;
+            } else {
+                return fail("URL invalid scheme lost concrete type");
+            };
+        },
+    };
+    when Url.parse("http://example.com:65536") in {
+        .Ok(_) then return fail("URL invalid port accepted"),
+        .Error(error) then {
+            if error is concrete: UrlError then {
+                #expect(concrete.kind() is .InvalidPort()) or return;
+            } else {
+                return fail("URL invalid port lost concrete type");
+            };
+        },
+    };
     let hostless = Url.parse("http://user@/").unwrap();
     #expect(UrlBuilder.from_url(hostless).build().unwrap().to_string() == "http://user@/") or return;
     #expect(Url.parse("https://user%20name:p%40ss@example.com/a%2Fb#x%20y").unwrap().username(
@@ -602,6 +648,7 @@ let codec_url_full_test(t: Test): Result[Void] = {
         .Ok(_) then #expect(false) or return,
         .Error(error) then {
             if error is concrete: UrlError then {
+                #expect(concrete.kind() is .InvalidEscape()) or return;
                 #expect(concrete.position() == 19) or return;
             } else {
                 #expect(false) or return;

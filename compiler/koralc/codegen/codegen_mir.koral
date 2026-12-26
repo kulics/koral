@@ -72,16 +72,17 @@ private let compute_non_owning_mir_locals(
                     .Local(local_id) then {
                         let key = local_id.raw_value;
                         saw_assignment_by_local.insert(key, true);
-                        let already_non_owning =
-                            all_non_owning_by_local.get(key) or else true;
+                        let already_non_owning = all_non_owning_by_local.get(key) or else true;
                         let target_type = when local_by_id.get(key) in {
                             .Some(local) then local.local_type,
                             .None() then Type.Unknown(),
                         };
                         all_non_owning_by_local.insert(
                             key,
-                            already_non_owning
-                                and is_non_owning_local_value(value, target_type),
+                            already_non_owning and is_non_owning_local_value(
+                                value,
+                                target_type,
+                            ),
                         );
                     },
                     _ then {},
@@ -700,10 +701,7 @@ private let build_mir_function_emit_plan(
         local_type_by_id.insert(local.id.raw_value, local.local_type);
         if local.storage is .Parameter() then {
             parameter_local_ids.insert(local.id.raw_value);
-            let _ = parameter_local_id_by_name.try_insert(
-                local.name,
-                local.id.raw_value,
-            );
+            let _ = parameter_local_id_by_name.try_insert(local.name, local.id.raw_value);
         } else if local.storage is .Capture() then {
             capture_local_ids.insert(local.id.raw_value);
         };
@@ -713,8 +711,10 @@ private let build_mir_function_emit_plan(
             return_count += 1;
         };
     };
-    let mutable non_owning_local_ids =
-        compute_non_owning_mir_locals(function, local_by_id);
+    let mutable non_owning_local_ids = compute_non_owning_mir_locals(
+        function,
+        local_by_id,
+    );
 
     // Borrowed-self convention (Swift's "guaranteed self" / ARC pair elision):
     // the analysis (codegen_borrowed_self.koral) proved this method's `self`
@@ -880,41 +880,7 @@ given MIRFunctionCodeEmitter {
     };
 
     callable_name_for_symbol(self, symbol: Symbol): String = {
-        when self.callable_name_cache.get(symbol.def_id.id) in {
-            .Some(name) then {
-                return name;
-            },
-            .None() then {},
-        };
-
-        when self.current_owner_callable_name_cache_prefix in {
-            .Some(owner_key_prefix) then {
-                let global_cache_key = "\(owner_key_prefix)|\(symbol.def_id.id.to_string())";
-                when self.codegen.current_owner_callable_c_name_cache.get(
-                    global_cache_key,
-                ) in {
-                    .Some(name) then {
-                        self.callable_name_cache.insert(symbol.def_id.id, name);
-                        return name;
-                    },
-                    .None() then {},
-                };
-            },
-            .None() then {},
-        };
-        let name = self.codegen.callable_c_name(symbol);
-        self.callable_name_cache.insert(symbol.def_id.id, name);
-        when self.current_owner_callable_name_cache_prefix in {
-            .Some(owner_key_prefix) then {
-                let global_cache_key = "\(owner_key_prefix)|\(symbol.def_id.id.to_string())";
-                self.codegen.current_owner_callable_c_name_cache.insert(
-                    global_cache_key,
-                    name,
-                );
-            },
-            .None() then {},
-        };
-        return name;
+        return self.codegen.callable_c_name(symbol);
     };
 
     local_info(self, local_id: MIRLocalID): Option[MIRLocal] = {
@@ -1411,9 +1377,10 @@ given MIRFunctionCodeEmitter {
                     .None() then Type.Unknown(),
                 };
                 let payload_type = self.codegen.managed_payload_type_name(handle_type);
-                Pair[String,String](
+                Pair[String, String](
                     "&((struct \(payload_type)*)\(name).ptr)->__lock",
-                    if acquire then "__koral_reentrant_lock_acquire" else "__koral_reentrant_lock_release",
+                    if acquire then "__koral_reentrant_lock_acquire"
+                    else "__koral_reentrant_lock_release",
                 )
             },
             .GlobalLock(def_id) then {
@@ -1425,7 +1392,7 @@ given MIRFunctionCodeEmitter {
                         self.context_name(def_id),
                     ),
                 };
-                Pair[String,String](
+                Pair[String, String](
                     "&__koral_glock_\(name)",
                     if acquire then "__koral_lock_acquire" else "__koral_lock_release",
                 )
@@ -1689,9 +1656,7 @@ given MIRFunctionCodeEmitter {
         return when operand in {
             .Local(local) then {
                 when self.local_type_by_id.get(local.raw_value) in {
-                    .Some(local_type) then if self.codegen.c_type_name(
-                        local_type,
-                    ) == "void" then "0"
+                    .Some(local_type) then if self.codegen.c_type_name(local_type) == "void" then "0"
                     else self.local_name(local),
                     .None() then self.local_name(local),
                 }
@@ -4943,7 +4908,8 @@ given MIRFunctionCodeEmitter {
 
     next_lambda_name(self): String = {
         let owner = self.codegen.callable_c_name(self.function.identifier);
-        let hash_input = "lambda\u{0}" + owner + "\u{0}" + self.lambda_counter.to_string();
+        let hash_input = "lambda\u{0}" + owner + "\u{0}" + self.lambda_counter.to_string(
+        );
         let name = "__koral_lambda_\(module_identity_hash(hash_input))";
         self.lambda_counter += 1;
         return name;
@@ -4958,8 +4924,9 @@ given MIRFunctionCodeEmitter {
             return false;
         };
         return when operand in {
-            .Local(local) then self.capture_local_ids.contains(local.raw_value)
-                or self.non_owning_local_ids.get(local.raw_value) is .Some(_),
+            .Local(local) then self.capture_local_ids.contains(local.raw_value) or self.non_owning_local_ids.get(
+                local.raw_value,
+            ) is .Some(_),
             _ then false,
         };
     };
@@ -5231,18 +5198,22 @@ given MIRFunctionCodeEmitter {
         let value_type = self.type_of_value(value);
         let weak_inner_opt = when value_type in {
             .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then {
-                let std_weak = self.codegen.context.std_type_def_id("Weak") or else def_id_invalid();
+                let std_weak = self.codegen.context.std_type_def_id("Weak") or else def_id_invalid(
+                );
                 let strong_inner = when inner in {
-                    .GenericStruct(template_def_id, args) then
-                        if std_weak.is_valid() and template_def_id == std_weak and args.count() == 1
-                            then args[0]
-                            else inner,
+                    .GenericStruct(template_def_id, args) then if std_weak.is_valid() and template_def_id == std_weak and args.count(
+                    ) == 1 then args[0] else inner,
                     .StructureType(def_id) or .EnumType(def_id) then {
-                        let std_weak_template = self.codegen.context.std_type_def_id("Weak") or else def_id_invalid();
-                        let template_def_id = self.codegen.context.get_template_def_id(def_id);
+                        let std_weak_template = self.codegen.context.std_type_def_id(
+                            "Weak",
+                        ) or else def_id_invalid();
+                        let template_def_id = self.codegen.context.get_template_def_id(
+                            def_id,
+                        );
                         if std_weak_template.is_valid() and template_def_id == std_weak_template then {
                             when self.codegen.context.get_type_arguments(def_id) in {
-                                .Some(args) then if args.count() == 1 then args[0] else inner,
+                                .Some(args) then if args.count() == 1 then args[0]
+                                else inner,
                                 .None() then inner,
                             }
                         } else inner
@@ -5252,10 +5223,11 @@ given MIRFunctionCodeEmitter {
                 Option[Type].Some(strong_inner)
             },
             .GenericStruct(template_def_id, args) then {
-                let std_weak = self.codegen.context.std_type_def_id("Weak") or else def_id_invalid();
-                if std_weak.is_valid() and template_def_id == std_weak and args.count() == 1
-                    then Option[Type].Some(args[0])
-                    else Option[Type].None()
+                let std_weak = self.codegen.context.std_type_def_id("Weak") or else def_id_invalid(
+                );
+                if std_weak.is_valid() and template_def_id == std_weak and args.count() == 1 then Option[Type].Some(
+                    args[0],
+                ) else Option[Type].None()
             },
             _ then Option[Type].None(),
         };
@@ -5264,50 +5236,64 @@ given MIRFunctionCodeEmitter {
                 let option_args = List[Type].new();
                 option_args.push(inner);
                 Type.GenericEnum(
-                    self.codegen.context.std_type_def_id("Option") or else def_id_invalid(),
+                    self.codegen.context.std_type_def_id("Option") or else def_id_invalid(
+                    ),
                     option_args,
                 )
             },
             _ then {
-                let option_template = self.codegen.context.std_type_def_id("Option") or else def_id_invalid();
+                let option_template = self.codegen.context.std_type_def_id("Option") or else def_id_invalid(
+                );
                 let repaired = when result_type in {
                     .GenericEnum(template_def_id, args) then {
-                        if template_def_id.is_valid() and template_def_id == option_template and args.count() == 1 then {
+                        if template_def_id.is_valid() and template_def_id == option_template and args.count(
+                        ) == 1 then {
                             let weak_or_plain_inner = args[0];
                             let repaired_inner = when weak_or_plain_inner in {
                                 .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
                                 .GenericStruct(template_def_id, nested_args) then {
-                                    let std_weak = self.codegen.context.std_type_def_id("Weak") or else def_id_invalid();
-                                    if std_weak.is_valid() and template_def_id == std_weak and nested_args.count() == 1
-                                        then nested_args[0]
-                                        else weak_or_plain_inner
+                                    let std_weak = self.codegen.context.std_type_def_id(
+                                        "Weak",
+                                    ) or else def_id_invalid();
+                                    if std_weak.is_valid() and template_def_id == std_weak and nested_args.count(
+                                    ) == 1 then nested_args[0] else weak_or_plain_inner
                                 },
                                 _ then weak_or_plain_inner,
                             };
                             let repaired_args = List[Type].new();
                             repaired_args.push(repaired_inner);
-                            Option[Type].Some(Type.GenericEnum(option_template, repaired_args))
+                            Option[Type].Some(
+                                Type.GenericEnum(option_template, repaired_args),
+                            )
                         } else Option[Type].None()
                     },
                     .EnumType(def_id) then {
                         when self.codegen.context.lookup_type(def_id) in {
                             .Some(mapped) then when mapped in {
                                 .GenericEnum(template_def_id, args) then {
-                                    if template_def_id.is_valid() and template_def_id == option_template and args.count() == 1 then {
+                                    if template_def_id.is_valid() and template_def_id == option_template and args.count(
+                                    ) == 1 then {
                                         let weak_or_plain_inner = args[0];
                                         let repaired_inner = when weak_or_plain_inner in {
                                             .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
                                             .GenericStruct(template_def_id, nested_args) then {
-                                                let std_weak = self.codegen.context.std_type_def_id("Weak") or else def_id_invalid();
-                                                if std_weak.is_valid() and template_def_id == std_weak and nested_args.count() == 1
-                                                    then nested_args[0]
-                                                    else weak_or_plain_inner
+                                                let std_weak = self.codegen.context.std_type_def_id(
+                                                    "Weak",
+                                                ) or else def_id_invalid();
+                                                if std_weak.is_valid() and template_def_id == std_weak and nested_args.count(
+                                                ) == 1 then nested_args[0]
+                                                else weak_or_plain_inner
                                             },
                                             _ then weak_or_plain_inner,
                                         };
                                         let repaired_args = List[Type].new();
                                         repaired_args.push(repaired_inner);
-                                        Option[Type].Some(Type.GenericEnum(option_template, repaired_args))
+                                        Option[Type].Some(
+                                            Type.GenericEnum(
+                                                option_template,
+                                                repaired_args,
+                                            ),
+                                        )
                                     } else Option[Type].None()
                                 },
                                 _ then Option[Type].None(),

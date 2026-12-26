@@ -47,7 +47,7 @@ Implementors are handles around shared mutable state and must be declared `type 
 trait RandomSource { … }
 ```
 
-**Related types:** [`UInt64`](../../modules/std/README.md#type-uint64)
+**Related types:** [`UInt64`](../../modules/std/README.md#type-uint64), [`UInt8`](../../modules/std/README.md#type-uint8), `Void`
 
 #### Required methods
 
@@ -60,6 +60,16 @@ generate(self): UInt64
 ```
 
 **Related types:** [`UInt64`](../../modules/std/README.md#type-uint64)
+
+##### `fill_bytes`
+
+Fill a mutable byte buffer in one implementation-defined operation.
+
+```koral
+fill_bytes(self, into: []mutable UInt8 =): Void
+```
+
+**Related types:** [`UInt8`](../../modules/std/README.md#type-uint8), `Void`
 
 <a id="trait-randomizable"></a>
 ### `Randomizable`
@@ -97,7 +107,7 @@ Typed draws, bounded integers, and collection utilities on every
 `RandomSource` (formerly the method surface of the `Random[R]` wrapper, now
 extended directly on the source).
 
-**Related types:** [`RandomSource`](../../modules/rand/README.md#trait-randomsource), [`Randomizable`](../../modules/rand/README.md#trait-randomizable), `T`, [`Range`](../../modules/std/README.md#type-range), [`Int`](../../modules/std/README.md#type-int), [`UInt`](../../modules/std/README.md#type-uint), `Any`, [`List`](../../modules/std/README.md#type-list), `Void`, [`Option`](../../modules/std/README.md#type-option), [`Float64`](../../modules/std/README.md#type-float64), [`Result`](../../modules/std/README.md#type-result), [`UInt8`](../../modules/std/README.md#type-uint8)
+**Related types:** [`RandomSource`](../../modules/rand/README.md#trait-randomsource), [`Randomizable`](../../modules/rand/README.md#trait-randomizable), `T`, [`Range`](../../modules/std/README.md#type-range), [`Int`](../../modules/std/README.md#type-int), [`UInt`](../../modules/std/README.md#type-uint), `Any`, [`List`](../../modules/std/README.md#type-list), `Void`, [`Option`](../../modules/std/README.md#type-option), [`Float64`](../../modules/std/README.md#type-float64), [`Result`](../../modules/std/README.md#type-result)
 
 #### Methods
 
@@ -208,16 +218,6 @@ choose_weighted[T: Any](self, list: []T, weights: []Float64 =): Result[T]
 ```
 
 **Related types:** `Any`, `T`, [`Float64`](../../modules/std/README.md#type-float64), [`Result`](../../modules/std/README.md#type-result)
-
-##### `fill_bytes`
-
-Fill `into` with random bytes (the input-buffer label is `into`).
-
-```koral
-fill_bytes(self, into: []mutable UInt8 =): Void
-```
-
-**Related types:** [`UInt8`](../../modules/std/README.md#type-uint8), `Void`
 
 ### `given UInt64: Randomizable { … }`
 
@@ -514,7 +514,7 @@ random[R: RandomSource](source: R): Int
 
 `RandomSource` for `SecureRandomSource`: fresh OS entropy per call.
 
-**Related types:** [`SecureRandomSource`](../../modules/rand/README.md#type-securerandomsource), [`RandomSource`](../../modules/rand/README.md#trait-randomsource), [`UInt64`](../../modules/std/README.md#type-uint64)
+**Related types:** [`SecureRandomSource`](../../modules/rand/README.md#type-securerandomsource), [`RandomSource`](../../modules/rand/README.md#trait-randomsource), [`UInt64`](../../modules/std/README.md#type-uint64), [`UInt8`](../../modules/std/README.md#type-uint8), `Void`
 
 #### Methods
 
@@ -529,18 +529,24 @@ generate(self): UInt64
 
 **Related types:** [`UInt64`](../../modules/std/README.md#type-uint64)
 
+##### `fill_bytes`
+
+Fill `into` with random bytes in one OS CSPRNG system call.
+
+```koral
+fill_bytes(self, into: []mutable UInt8 =): Void
+```
+
+**Related types:** [`UInt8`](../../modules/std/README.md#type-uint8), `Void`
+
 ### `given SecureRandomSource { … }`
 
 - **Target:** [`SecureRandomSource`](../../modules/rand/README.md#type-securerandomsource)
 - **Defined in:** [`std/rand`](../../modules/rand/README.md)
 
-Fast path for `fill_bytes` (overriding the byte-at-a-time extension from
-`given RandomSource`): the OS CSPRNG natively fills arbitrary lengths in one
-system call, whereas the default extension performs one `generate` call -- and
-thus one system call -- per byte. The type's own method shadows the trait
-extension with the same name.
+Constructors for `SecureRandomSource`.
 
-**Related types:** [`SecureRandomSource`](../../modules/rand/README.md#type-securerandomsource), [`UInt8`](../../modules/std/README.md#type-uint8), `Void`
+**Related types:** [`SecureRandomSource`](../../modules/rand/README.md#type-securerandomsource)
 
 #### Methods
 
@@ -553,17 +559,6 @@ new(): SecureRandomSource
 ```
 
 **Related types:** [`SecureRandomSource`](../../modules/rand/README.md#type-securerandomsource)
-
-##### `fill_bytes`
-
-Fill `into` with random bytes (the input-buffer label is `into`) in ONE
-system call.
-
-```koral
-fill_bytes(self, into: []mutable UInt8 =): Void
-```
-
-**Related types:** [`UInt8`](../../modules/std/README.md#type-uint8), `Void`
 
 ### `given DefaultRandomSource { … }`
 
@@ -604,7 +599,7 @@ new(): DefaultRandomSource
 
 RandomSource conformance producing raw 64-bit output from the xoshiro256** algorithm.
 
-**Related types:** [`DefaultRandomSource`](../../modules/rand/README.md#type-defaultrandomsource), [`RandomSource`](../../modules/rand/README.md#trait-randomsource), [`UInt64`](../../modules/std/README.md#type-uint64)
+**Related types:** [`DefaultRandomSource`](../../modules/rand/README.md#type-defaultrandomsource), [`RandomSource`](../../modules/rand/README.md#trait-randomsource), [`UInt64`](../../modules/std/README.md#type-uint64), [`UInt8`](../../modules/std/README.md#type-uint8), `Void`
 
 #### Methods
 
@@ -617,4 +612,14 @@ generate(self): UInt64
 ```
 
 **Related types:** [`UInt64`](../../modules/std/README.md#type-uint64)
+
+##### `fill_bytes`
+
+Fill a byte buffer from the shared xoshiro256** state.
+
+```koral
+fill_bytes(self, into: []mutable UInt8 =): Void
+```
+
+**Related types:** [`UInt8`](../../modules/std/README.md#type-uint8), `Void`
 

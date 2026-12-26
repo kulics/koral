@@ -259,12 +259,15 @@ extension TypeChecker {
   /// Mirrors koralc `method_decl_conflict`.
   func methodDeclConflict(_ existing: MethodDeclRecord, incoming: MethodDeclRecord) -> DeclConflict? {
     guard methodScopesMeet(existing.scope, incoming.scope) else { return nil }
-    if case .tool = incoming.kind {
-      return .toolDefers
-    }
-    if case .tool = existing.kind {
-      // A non-tool declaration overrides a tool occupant in any order.
-      return nil
+    let existingIsTool: Bool
+    if case .tool = existing.kind { existingIsTool = true } else { existingIsTool = false }
+    let incomingIsTool: Bool
+    if case .tool = incoming.kind { incomingIsTool = true } else { incomingIsTool = false }
+    if existingIsTool || incomingIsTool {
+      if existingIsTool && incomingIsTool {
+        return nil
+      }
+      return .ambiguous
     }
     let crossScope: Bool
     switch (existing.scope, incoming.scope) {
@@ -294,7 +297,6 @@ extension TypeChecker {
     switch c {
     case .duplicate: return 2
     case .ambiguous: return 1
-    case .toolDefers: return 0
     }
   }
 
@@ -311,9 +313,10 @@ extension TypeChecker {
 
   /// Declare `record` in the namespace and answer the conflict verdict -- the
   /// single declaration-time authority (docs/design/method-namespace.md).
-  /// Scope-disjoint declarations never meet; a tool defers to any occupant and
-  /// a non-tool overrides a tool occupant; overlapping non-tool declarations
-  /// collide across scope kinds outright and within one scope by kind. Each
+  /// Scope-disjoint declarations never meet; tool/inherent or tool/requirement
+  /// occupants collide explicitly regardless of registration order; overlapping
+  /// non-tool declarations collide across scope kinds outright and within one
+  /// scope by kind. Multiple tool declarations may share a name. Each
   /// call is one declaration occurrence (the callers funnel a member exactly
   /// once), so every arrival is judged -- two same-named members of one block
   /// meet here exactly like two blocks do. Mirrors koralc
@@ -383,8 +386,9 @@ extension TypeChecker {
   /// Same-name tool methods from several trait tool sources: an UNQUALIFIED
   /// call does not choose implicitly (guide "Override and Conflict Rules" --
   /// `Type(Trait).method(...)` is the disambiguation). An inherent or
-  /// requirement occupant makes the winner unique (a tool defers), so those
-  /// names pass. Mirrors koralc `ambiguous_tool_method_at_call`.
+  /// requirement occupant sharing the name with a tool is already reported as
+  /// an explicit declaration conflict. Mirrors koralc
+  /// `ambiguous_tool_method_at_call`.
   func checkToolMethodAmbiguity(on selfType: Type, name: String) throws {
     let owner = context.methodOwner(of: selfType)
     guard let records = declaredMethodRecords[owner]?[name] else { return }

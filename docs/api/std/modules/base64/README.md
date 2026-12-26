@@ -31,6 +31,59 @@ type mutable Base64Encoder[W: Writer]
 
 **Related types:** [`Writer`](../../modules/io/README.md#trait-writer)
 
+<a id="type-base64errorkind"></a>
+### `Base64ErrorKind`
+
+Stable categories for base64 decoding failures.
+
+```koral
+type sendable Base64ErrorKind { … }
+```
+
+#### Variants
+
+##### `InvalidLength`
+
+```koral
+InvalidLength()
+```
+
+##### `UnexpectedPadding`
+
+```koral
+UnexpectedPadding()
+```
+
+##### `InvalidCharacter`
+
+```koral
+InvalidCharacter()
+```
+
+##### `NonZeroTrailingBits`
+
+```koral
+NonZeroTrailingBits()
+```
+
+##### `BufferedInput`
+
+```koral
+BufferedInput()
+```
+
+##### `State`
+
+```koral
+State()
+```
+
+##### `Other`
+
+```koral
+Other()
+```
+
 <a id="type-base64error"></a>
 ### `Base64Error`
 
@@ -301,9 +354,19 @@ Prevent silently dropping a pending base64 tail.
 
 Inspect base64 decoding diagnostics.
 
-**Related types:** [`Base64Error`](../../modules/base64/README.md#type-base64error), [`String`](../../modules/std/README.md#type-string), [`Int`](../../modules/std/README.md#type-int)
+**Related types:** [`Base64Error`](../../modules/base64/README.md#type-base64error), [`Base64ErrorKind`](../../modules/base64/README.md#type-base64errorkind), [`String`](../../modules/std/README.md#type-string), [`Int`](../../modules/std/README.md#type-int)
 
 #### Methods
+
+##### `kind`
+
+Return the stable base64 failure category.
+
+```koral
+kind(self): Base64ErrorKind
+```
+
+**Related types:** [`Base64ErrorKind`](../../modules/base64/README.md#type-base64errorkind)
 
 ##### `detail`
 

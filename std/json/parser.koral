@@ -70,7 +70,17 @@ given JsonParser {
     // --- Error construction ---
 
     make_error(self, msg: String): Result[JsonValue] =
-        Result[JsonValue].Error(JsonError(msg, self.pos));
+        Result[JsonValue].Error(JsonError(JsonErrorKind.Syntax(), msg, self.pos));
+
+    make_unexpected_end_error(self): Result[JsonValue] =
+        Result[JsonValue].Error(
+            JsonError(JsonErrorKind.UnexpectedEnd(), "unexpected end of input", self.pos),
+        );
+
+    make_limit_error(self): Result[JsonValue] =
+        Result[JsonValue].Error(
+            JsonError(JsonErrorKind.Limit(), "maximum nesting depth exceeded", self.pos),
+        );
 
     // --- Whitespace handling ---
 
@@ -99,7 +109,7 @@ given JsonParser {
 
     expect_char(self, expected: UInt8): Result[JsonValue] = {
         if self.pos >= self.len then {
-            return self.make_error("unexpected end of input");
+            return self.make_unexpected_end_error();
         };
         let b = self.input[self.pos];
         if b == expected then {
@@ -119,7 +129,7 @@ given JsonParser {
 
     parse_null(self): Result[JsonValue] = {
         if self.pos + 4 > self.len then {
-            return self.make_error("unexpected end of input");
+            return self.make_unexpected_end_error();
         };
         if self.input[self.pos] == 'n' and self.input[self.pos + 1] == 'u' and self.input[
             self.pos + 2
@@ -132,7 +142,7 @@ given JsonParser {
 
     parse_true(self): Result[JsonValue] = {
         if self.pos + 4 > self.len then {
-            return self.make_error("unexpected end of input");
+            return self.make_unexpected_end_error();
         };
         if self.input[self.pos] == 't' and self.input[self.pos + 1] == 'r' and self.input[
             self.pos + 2
@@ -145,7 +155,7 @@ given JsonParser {
 
     parse_false(self): Result[JsonValue] = {
         if self.pos + 5 > self.len then {
-            return self.make_error("unexpected end of input");
+            return self.make_unexpected_end_error();
         };
         if self.input[self.pos] == 'f' and self.input[self.pos + 1] == 'a' and self.input[
             self.pos + 2
@@ -159,7 +169,7 @@ given JsonParser {
     // --- String error construction ---
 
     make_string_error(self, msg: String): Result[String] =
-        Result[String].Error(JsonError(msg, self.pos));
+        Result[String].Error(JsonError(JsonErrorKind.Syntax(), msg, self.pos));
 
     /// Append the whole rune at `pos` to the error message. The message builder
     /// holds text, so it must never receive fragment bytes from a multibyte
@@ -178,7 +188,13 @@ given JsonParser {
         let mutable value: UInt = 0;
         for _ in 0..<4 then {
             if self.pos >= self.len then {
-                return .Error(JsonError("invalid unicode escape", self.pos));
+                return .Error(
+                    JsonError(
+                        JsonErrorKind.InvalidUnicodeEscape(),
+                        "invalid unicode escape",
+                        self.pos,
+                    ),
+                );
             };
             let b = self.input[self.pos];
             let digit = if b >= '0' and b <= '9' then {
@@ -188,7 +204,13 @@ given JsonParser {
             } else if b >= 'A' and b <= 'F' then {
                 UInt((b - 'A')) + 10
             } else {
-                return .Error(JsonError("invalid unicode escape", self.pos));
+                return .Error(
+                    JsonError(
+                        JsonErrorKind.InvalidUnicodeEscape(),
+                        "invalid unicode escape",
+                        self.pos,
+                    ),
+                );
             };
             value = value * 16 + digit;
             self.pos += 1;
@@ -362,7 +384,7 @@ given JsonParser {
             self.skip_whitespace();
 
             if self.pos >= self.len then {
-                return self.make_error("unexpected end of input");
+                return self.make_unexpected_end_error();
             };
 
             let b = self.input[self.pos];
@@ -408,7 +430,7 @@ given JsonParser {
 
             // Expect ':'
             if self.pos >= self.len then {
-                return self.make_error("unexpected end of input");
+                return self.make_unexpected_end_error();
             };
             if self.input[self.pos] != ':' then {
                 return self.make_error("expected ':'");
@@ -426,7 +448,7 @@ given JsonParser {
             self.skip_whitespace();
 
             if self.pos >= self.len then {
-                return self.make_error("unexpected end of input");
+                return self.make_unexpected_end_error();
             };
 
             let b = self.input[self.pos];
@@ -547,12 +569,12 @@ given JsonParser {
         // `depth` counts enclosing arrays/objects; refuse to recurse past the
         // documented cap instead of overflowing the call stack.
         if depth > max_json_depth then {
-            return self.make_error("maximum nesting depth exceeded");
+            return self.make_limit_error();
         };
         self.skip_whitespace();
         when self.peek() in {
             .None() then {
-                return self.make_error("unexpected end of input");
+                return self.make_unexpected_end_error();
             },
             .Some(b) then {
                 if b == 'n' then {
@@ -639,6 +661,7 @@ private let strip_jsonc(input: String): Result[String] = {
                 if i >= count then {
                     return Result[String].Error(
                         JsonError(
+                            JsonErrorKind.Syntax(),
                             "parse_jsonc: unterminated block comment at offset \(i)",
                             i,
                         ),
@@ -707,7 +730,13 @@ given JsonValue {
         let value = parser.parse_value(0) or return;
         parser.skip_whitespace();
         if parser.pos < parser.len then {
-            return .Error(JsonError("trailing characters after JSON value", parser.pos));
+            return .Error(
+                JsonError(
+                    JsonErrorKind.TrailingCharacters(),
+                    "trailing characters after JSON value",
+                    parser.pos,
+                ),
+            );
         };
         return .Ok(value);
     };

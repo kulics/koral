@@ -1,10 +1,29 @@
 using "std" { ... };
 using "std/io" { IoError, Reader, Writer };
+/// Stable categories for MIME value and header parsing failures.
+public type sendable MimeErrorKind {
+    Syntax(),
+    InvalidUtf8(),
+    InvalidExtendedValue(),
+    InvalidCharset(),
+    InvalidBoundary(),
+    MissingHeader(),
+    State(),
+    Other(),
+};
+
 /// A MIME value or header parsing failure.
-public type sendable MimeError(protected detail: String, protected position: Int);
+public type sendable MimeError(
+    protected kind: MimeErrorKind,
+    protected detail: String,
+    protected position: Int,
+);
 
 /// Inspect MIME parsing diagnostics.
 given MimeError {
+    /// Return the stable MIME failure category.
+    public kind(self): MimeErrorKind = self.kind;
+
     /// Return the parser diagnostic.
     public detail(self): String = self.detail;
 
@@ -56,8 +75,15 @@ public type sendable MimeSniffResult(
     protected _confidence: MimeSniffConfidence,
 );
 
+protected let mime_error_kind(
+    kind: MimeErrorKind,
+    detail: String,
+    position: Int,
+): MimeError =
+    MimeError(kind, detail, position);
+
 protected let mime_error(detail: String, position: Int): MimeError =
-    MimeError(detail, position);
+    mime_error_kind(MimeErrorKind.Syntax(), detail, position);
 
 protected type MimeFailure(error: Error);
 
@@ -252,7 +278,8 @@ protected let parse_parameters(
             );
         };
         at = skip_ows(text, at + 1);
-        let value_position = if at < bytes.count() and bytes[at] == 34 then at + 1 else at;
+        let value_position = if at < bytes.count() and bytes[at] == 34 then at + 1
+        else at;
         let value_pair = parse_parameter_value(text, at) or let e in {
             return Result[Pair[List[Pair[String, String]], List[Int]]].Error(e);
         };

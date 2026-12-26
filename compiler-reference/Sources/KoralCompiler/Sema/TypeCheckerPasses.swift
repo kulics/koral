@@ -1987,7 +1987,7 @@ extension TypeChecker {
         for method in methods {
           if requirementNames.contains(method.name) {
             throw SemanticError(.generic(
-              "Trait entity method '\(method.name)' conflicts with requirement in trait '\(traitName)'"
+              "Ambiguous method '\(method.name)' for type '\(traitName)' via trait extensions"
             ), span: span)
           }
           // The tool member is part of the trait's interface (trait objects
@@ -2191,12 +2191,36 @@ extension TypeChecker {
           case .some(.ambiguous):
             try handleError(SemanticError(.generic(
               "Ambiguous method '\(method.name)' for type '\(genericSelfType.description)' via trait extensions"
-            ), span: span))
-            continue
-          case .some(.toolDefers):
+            ), span: .unknown))
             continue
           case .none:
             break
+          }
+          // Generic conformances also expose the trait's tool methods. Register
+          // those tools against the generic target owner so Tool/Inherent
+          // conflicts are order-independent, not only discovered at concrete
+          // receiver materialization.
+          if let traitDefId = providingTrait {
+            let toolEntries = try flattenedTraitToolMethodEntries(forDefId: traitDefId)
+            for (toolName, toolEntry) in toolEntries.sorted(by: { $0.key < $1.key }) {
+              let toolVerdict = declareMethod(MethodDeclRecord(
+                owner: genericOwnerKey,
+                name: toolName,
+                scope: .family,
+                kind: .tool(trait: traitDefId),
+                sourceDefId: toolEntry.method.defId))
+              switch toolVerdict {
+              case .some(.duplicate):
+                throw SemanticError.duplicateDefinition(toolName, span: span)
+              case .some(.ambiguous):
+                try handleError(SemanticError(.generic(
+                  "Ambiguous method '\(toolName)' for type '\(genericSelfType.description)' via trait extensions"
+                ), span: .unknown))
+                continue
+              case .none:
+                break
+              }
+            }
           }
           // A generic trait-tool member (`given[T] Trait[T] { ... }`) joins the
           // trait's interface -- trait objects dispatch through it -- and its
@@ -2315,14 +2339,9 @@ extension TypeChecker {
             checkedParameters: checkedParams,
             checkedReturnType: checkedReturnType
           ))
-          // An inherent generic-given member owns its name on the target
-          // type: the per-conformance tool materialization's (b') guard reads
-          // this set, and without the stamp a trait-tool copy landed beside --
-          // and firstIndex-replaced -- the inherent template. The
-          // instantiated-receiver dispatch then answered with the tool body,
-          // violating 固有×工具=固有优先. A trait-target generic given
-          // (`given[T] Trait[T] { … }`) IS the trait's tool block: its members
-          // are tools and must not claim the name.
+          // An inherent generic-given member is marked for the method face.
+          // It must still enter the namespace conflict algebra: a same-name
+          // trait tool on the concrete target is an explicit ambiguity.
           if providingTrait == nil && !isTraitTarget {
             markInherentMethod(owner: genericOwnerKey, name: registeredMethod.name)
           }
@@ -2384,8 +2403,6 @@ extension TypeChecker {
             try handleError(SemanticError(.generic(
               "Ambiguous method '\(method.name)' for type '\(type.description)' via trait extensions"
             ), span: span))
-            continue
-          case .some(.toolDefers):
             continue
           case .none:
             break
@@ -2761,7 +2778,7 @@ extension TypeChecker {
               try handleError(SemanticError(.generic(
                 "Ambiguous method '\(method.name)' for type '\(selfType.description)' via trait extensions"
               ), span: span))
-            case .some(.toolDefers), .none:
+            case .none:
               break
             }
           }
@@ -2820,8 +2837,6 @@ extension TypeChecker {
               "Ambiguous method '\(m.name)' for type '\(baseName)' via trait extensions"
             ), span: span))
             continue
-          case .some(.toolDefers):
-            continue
           case .none:
             break
           }
@@ -2875,8 +2890,6 @@ extension TypeChecker {
             try handleError(SemanticError(.generic(
               "Ambiguous method '\(method.name)' for type '\(type.description)' via trait extensions"
             ), span: span))
-            continue
-          case .some(.toolDefers):
             continue
           case .none:
             break
@@ -5276,20 +5289,6 @@ extension TypeChecker {
         if ownRequirements[toolName] != nil {
           continue
         }
-        // Respect explicit implementation override if names coincide.
-        if methods.contains(where: { $0.name == toolName }) {
-          continue
-        }
-        if methodInfos.contains(where: { $0.method.name == toolName }) {
-          continue
-        }
-        // An inherent method owns its name (guide: "Inherent type methods win
-        // over trait tool methods") -- never overwrite one with a tool copy,
-        // in any registration order.
-        if inherentMethodNames[context.methodOwner(of: selfType)]?.contains(toolName) == true {
-          continue
-        }
-
         let (functionType, params, returnType) = try buildTraitToolMethodInfo(
           toolMethod,
           toolTypeParams: toolTypeParams
@@ -5333,7 +5332,10 @@ extension TypeChecker {
           scope: toolScope,
           kind: givenMemberDeclKind(providingTrait: traitDefId, methodName: toolName),
           sourceDefId: toolMethod.defId))
-        if case .some(.toolDefers) = toolDeclVerdict {
+        if case .some(.ambiguous) = toolDeclVerdict {
+          try handleError(SemanticError(.generic(
+            "Ambiguous method '\(toolName)' for type '\(selfType.description)' via trait extensions"
+          ), span: context.containsGenericParameter(selfType) ? .unknown : span))
           continue
         }
         // METHOD FACE (§3.4): a materialized tool is the TRAIT's method -- stamp

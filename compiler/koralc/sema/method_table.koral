@@ -54,10 +54,6 @@ public type DeclConflict {
     /// Two DISTINCT declarations' requirement witnesses on one range: the
     /// ambiguous-trait-extension complaint the method face resolves.
     Ambiguous(),
-    /// A tool declaration meeting any occupant of the name: the tool never
-    /// owns the name and defers (guide: inherent type methods win over trait
-    /// tool methods).
-    ToolDefers(),
 };
 
 /// Do two scopes cover a common receiver?
@@ -80,14 +76,13 @@ public let method_decl_conflict(
     if not method_scopes_meet(existing.scope, incoming.scope) then {
         return Option[DeclConflict].None();
     };
-    when incoming.kind in {
-        .Tool(_) then return Option[DeclConflict].Some(DeclConflict.ToolDefers()),
-        _ then {},
-    };
-    when existing.kind in {
-        // A non-tool declaration overrides a tool occupant in any order.
-        .Tool(_) then return Option[DeclConflict].None(),
-        _ then {},
+    let existing_is_tool = existing.kind is .Tool(_);
+    let incoming_is_tool = incoming.kind is .Tool(_);
+    if existing_is_tool or incoming_is_tool then {
+        if existing_is_tool and incoming_is_tool then {
+            return Option[DeclConflict].None();
+        };
+        return Option[DeclConflict].Some(DeclConflict.Ambiguous());
     };
     let cross_scope = when existing.scope in {
         .Family() then incoming.scope is .Instance(_),
@@ -111,7 +106,6 @@ public let decl_conflict_rank(c: DeclConflict): Int = {
     return when c in {
         .Duplicate() then 2,
         .Ambiguous() then 1,
-        .ToolDefers() then 0,
     };
 };
 
@@ -121,7 +115,8 @@ public let worse_decl_conflict(
 ): Option[DeclConflict] = {
     return when a in {
         .Some(ac) then when b in {
-            .Some(bc) then if decl_conflict_rank(bc) > decl_conflict_rank(ac) then b else a,
+            .Some(bc) then if decl_conflict_rank(bc) > decl_conflict_rank(ac) then b
+            else a,
             .None() then a,
         },
         .None() then b,
@@ -196,7 +191,8 @@ given MethodTable {
         method: Symbol,
         source_def_id: DefId,
     ): Bool = {
-        let mutable sources = self.method_sources.get(owner) or else Dict[String, List[DefId]].new();
+        let mutable sources = self.method_sources.get(owner) or else Dict[String, List[DefId]].new(
+        );
         let mutable source_list = sources.get(method_name) or else List[DefId].new();
         let mutable already_known = false;
         for existing_source in source_list then {
@@ -226,23 +222,26 @@ given MethodTable {
     /// Declare `record` in the namespace and answer the conflict verdict --
     /// the single declaration-time authority (method-namespace.md).
     ///
-    /// Scope-disjoint declarations never meet; a tool defers to any occupant
-    /// and a non-tool overrides a tool occupant; overlapping non-tool
-    /// declarations collide across scope kinds outright (`Instance` x `Family`
+    /// Scope-disjoint declarations never meet; tool/inherent and
+    /// tool/requirement occupants collide explicitly regardless of
+    /// registration order; overlapping non-tool declarations collide across
+    /// scope kinds outright (`Instance` x `Family`
     /// is the no-overlap rule) and within one scope by kind. Each call is one
     /// declaration occurrence (the callers funnel a member exactly once), so
     /// every arrival is judged -- two same-named members of one block meet
     /// here exactly like two blocks do. The caller reports the verdict; this
     /// table has no diagnostic channel.
     public declare_method(self, record: MethodDeclRecord): Option[DeclConflict] = {
-        let mutable by_name = self.declared.get(record.owner) or else Dict[
-            String,
-            List[MethodDeclRecord],
-        ].new();
-        let mutable records = by_name.get(record.name) or else List[MethodDeclRecord].new();
+        let mutable by_name = self.declared.get(record.owner) or else Dict[String, List[MethodDeclRecord]].new(
+        );
+        let mutable records = by_name.get(record.name) or else List[MethodDeclRecord].new(
+        );
         let mutable verdict = Option[DeclConflict].None();
         for existing in records then {
-            verdict = worse_decl_conflict(verdict, method_decl_conflict(existing, record));
+            verdict = worse_decl_conflict(
+                verdict,
+                method_decl_conflict(existing, record),
+            );
         };
         records.push(record);
         by_name.insert(record.name, records);
@@ -275,7 +274,8 @@ given MethodTable {
         method_name: String,
         trait_def_id: DefId,
     ): Void = {
-        let mutable by_name = self.method_traits.get(owner) or else Dict[String, List[DefId]].new();
+        let mutable by_name = self.method_traits.get(owner) or else Dict[String, List[DefId]].new(
+        );
         let mutable traits = by_name.get(method_name) or else List[DefId].new();
         for existing in traits then {
             if existing == trait_def_id then {
@@ -308,7 +308,8 @@ given MethodTable {
         self_args: List[Type],
     ): Option[MethodInstanceSlot] = {
         let slots = when self.instance_methods.get(owner) in {
-            .Some(by_name) then by_name.get(method_name) or else List[MethodInstanceSlot].new(),
+            .Some(by_name) then by_name.get(method_name) or else List[MethodInstanceSlot].new(
+            ),
             .None() then List[MethodInstanceSlot].new(),
         };
         for slot in slots then {
@@ -337,11 +338,10 @@ given MethodTable {
         inherent: Bool,
         providing_trait: Option[DefId],
     ): Bool = {
-        let mutable by_name = self.instance_methods.get(owner) or else Dict[
-            String,
-            List[MethodInstanceSlot],
-        ].new();
-        let mutable slots = by_name.get(method_name) or else List[MethodInstanceSlot].new();
+        let mutable by_name = self.instance_methods.get(owner) or else Dict[String, List[MethodInstanceSlot]].new(
+        );
+        let mutable slots = by_name.get(method_name) or else List[MethodInstanceSlot].new(
+        );
         let mutable made_ambiguous = false;
         let mutable replaced_index = Option[Int].None();
         for pair in slots.lazy().enumerate() then {
@@ -361,13 +361,7 @@ given MethodTable {
             },
             .None() then {},
         };
-        let slot = MethodInstanceSlot(
-            self_args,
-            method,
-            source_def_id,
-            inherent,
-            traits,
-        );
+        let slot = MethodInstanceSlot(self_args, method, source_def_id, inherent, traits);
         when replaced_index in {
             .Some(index) then {
                 slots[index] = slot;

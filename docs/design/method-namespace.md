@@ -91,14 +91,14 @@ scope 不相交则一律合法（不相交实例可同名）。scope 相交时�
 
 |  | `Inherent` | `Requirement(T)` | `Tool(T)` |
 |---|---|---|---|
-| **`Inherent`** | `Duplicate definition: <name>` | `Duplicate definition: <name>`（任何声明顺序） | 合法：Inherent 胜，工具不占名 |
-| **`Requirement(T)`** | — | 同 trait 双实现先被 conformance 冲突拒（"Conflicting conformance"）；异 trait 同名到同一范围 = 现行 ambiguous 诊断（文案保留） | 合法：要求胜，工具让位（现状：tool never owns） |
+| **`Inherent`** | `Duplicate definition: <name>` | `Duplicate definition: <name>`（任何声明顺序） | `Ambiguous method '<n>' for type '<T>' via trait extensions` |
+| **`Requirement(T)`** | — | 同 trait 双实现先被 conformance 冲突拒（"Conflicting conformance"）；异 trait 同名到同一范围 = 现行 ambiguous 诊断（文案保留） | `Ambiguous method '<n>' for type '<T>' via trait extensions` |
 | **`Tool(T)`** | — | — | 合法：共存，可调性由方法面决定（§3.4） |
 
 - 诊断文案与现行逐字一致：`Duplicate definition: <name>`、`Ambiguous method '<n>'
   for type '<T>' via trait extensions`、`Conflicting conformance: …`。
-- 工具块（`given T { … }`）在两层里都不占名：跨种类 scope 与同 scope 的
-  `Tool` 行都放行，可调性交方法面（§3.4）。
+- 工具块（`given T { … }`）可与同范围内另一个工具块共存；工具与
+  Inherent / Requirement 同名时一律显式歧义，不按注册或声明顺序让位。
 
 ### 注册漏斗与派生索引
 
@@ -111,9 +111,9 @@ scope 不相交则一律合法（不相交实例可同名）。scope 相交时�
 ### 查找是全序
 
 接收者 r 上取 `r ∈ scope` 的记录：`Instance` 先于 `Family`（更具体者优先——仅在
-工具记录共存时才实际裁决），kind 优先级 `Inherent > Requirement > Tool`；`Tool`
-与 `Requirement` 的可调性另由方法面门（§3.4）过滤。代数保证非工具记录至多一条，
-**查找不需要"谁先注册"参与裁决**——现行的注册顺序竞态（inherent 标志先到先得）消失。
+工具记录共存时才实际裁决）。冲突代数保证 Inherent / Requirement / Tool 的非法组合在
+声明点被拒绝；合法的多工具记录只由方法面门（§3.4）决定可调性。
+**查找不需要"谁先注册"参与裁决**——注册顺序不改变接受或拒绝结果。
 
 ## 替代方案
 
@@ -133,13 +133,14 @@ scope 不相交则一律合法（不相交实例可同名）。scope 相交时�
 ## 风险与未决
 
 - **双编译器镜像。** 两侧同批改，差分预言机（行为 + 诊断逐字比对）是迁移的安全网；
-  逐格保真的重点是 `Requirement × Requirement` 行与工具让位行，以现有测试钉住。
+  逐格保真的重点是 `Requirement × Requirement` 行与 Tool × Inherent /
+  Tool × Requirement 行，以正反用例和两种声明顺序钉住。
 - **裸泛型目标已关闭（2026-12-05）：`given Box` 必须拒绝。** 它既不是一个可注册的实例，
   也没有给类型参数提供绑定位置，曾因此形成不可见的死声明。整族写
   `given[T: Any] Box[T] { ... }`，单实例写 `given Box[Int] { ... }`；两端编译器都在
   声明处诊断裸构造器形态，不入方法表。
-- **未决：工具让位是否改为显式一行。** 现状 tool never owns the name（后注册的
-  inherent/要求覆盖工具副本）；代数已把它表达为合法行，是否再区分"先来后到"待议。
+- **已裁定：工具不再让位。** Tool 与 Inherent / Requirement 重叠是显式歧义，
+  与声明或注册顺序无关；只有 Tool × Tool 共存才继续由方法面决定可调性。
 
 ## 实施
 

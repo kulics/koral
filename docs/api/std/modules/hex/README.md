@@ -30,6 +30,47 @@ type mutable HexEncoder[W: Writer]
 
 **Related types:** [`Writer`](../../modules/io/README.md#trait-writer)
 
+<a id="type-hexerrorkind"></a>
+### `HexErrorKind`
+
+Stable categories for hexadecimal decoding failures.
+
+```koral
+type sendable HexErrorKind { … }
+```
+
+#### Variants
+
+##### `OddLength`
+
+```koral
+OddLength()
+```
+
+##### `InvalidDigit`
+
+```koral
+InvalidDigit()
+```
+
+##### `BufferedInput`
+
+```koral
+BufferedInput()
+```
+
+##### `State`
+
+```koral
+State()
+```
+
+##### `Other`
+
+```koral
+Other()
+```
+
 <a id="type-hexerror"></a>
 ### `HexError`
 
@@ -269,9 +310,19 @@ pending codec state.
 
 Inspect hexadecimal decoding diagnostics.
 
-**Related types:** [`HexError`](../../modules/hex/README.md#type-hexerror), [`String`](../../modules/std/README.md#type-string), [`Int`](../../modules/std/README.md#type-int)
+**Related types:** [`HexError`](../../modules/hex/README.md#type-hexerror), [`HexErrorKind`](../../modules/hex/README.md#type-hexerrorkind), [`String`](../../modules/std/README.md#type-string), [`Int`](../../modules/std/README.md#type-int)
 
 #### Methods
+
+##### `kind`
+
+Return the stable hexadecimal failure category.
+
+```koral
+kind(self): HexErrorKind
+```
+
+**Related types:** [`HexErrorKind`](../../modules/hex/README.md#type-hexerrorkind)
 
 ##### `detail`
 

@@ -149,17 +149,29 @@ public let decode_percent(s: String): Result[String] = {
         if b == 37 then {
             if i + 2 >= bytes.count() then {
                 return Result[String].Error(
-                    UrlError("decode_percent: truncated escape at offset \(i)", i),
+                    UrlError(
+                        UrlErrorKind.InvalidEscape(),
+                        "decode_percent: truncated escape at offset \(i)",
+                        i,
+                    ),
                 );
             };
             let hi = hex_digit(bytes[i + 1]) or else {
                 return Result[String].Error(
-                    UrlError("decode_percent: invalid escape at offset \(i)", i),
+                    UrlError(
+                        UrlErrorKind.InvalidEscape(),
+                        "decode_percent: invalid escape at offset \(i)",
+                        i,
+                    ),
                 );
             };
             let lo = hex_digit(bytes[i + 2]) or else {
                 return Result[String].Error(
-                    UrlError("decode_percent: invalid escape at offset \(i)", i),
+                    UrlError(
+                        UrlErrorKind.InvalidEscape(),
+                        "decode_percent: invalid escape at offset \(i)",
+                        i,
+                    ),
                 );
             };
             out.push(UInt8((hi << 4) | lo));
@@ -175,6 +187,7 @@ public let decode_percent(s: String): Result[String] = {
     if invalid_at >= 0 then {
         return Result[String].Error(
             UrlError(
+                UrlErrorKind.InvalidUtf8(),
                 "decode_percent: decoded bytes are not valid UTF-8",
                 origins[invalid_at],
             ),
@@ -229,17 +242,29 @@ protected let query_unescape(s: String, who: String, at: Int): Result[String] = 
         if b == 37 then {
             if i + 2 >= swapped.count() then {
                 return Result[String].Error(
-                    UrlError("\(who): truncated escape at offset \(at + i)", at + i),
+                    UrlError(
+                        UrlErrorKind.InvalidEscape(),
+                        "\(who): truncated escape at offset \(at + i)",
+                        at + i,
+                    ),
                 );
             };
             let hi = hex_digit(swapped[i + 1]) or else {
                 return Result[String].Error(
-                    UrlError("\(who): invalid escape at offset \(at + i)", at + i),
+                    UrlError(
+                        UrlErrorKind.InvalidEscape(),
+                        "\(who): invalid escape at offset \(at + i)",
+                        at + i,
+                    ),
                 );
             };
             let lo = hex_digit(swapped[i + 2]) or else {
                 return Result[String].Error(
-                    UrlError("\(who): invalid escape at offset \(at + i)", at + i),
+                    UrlError(
+                        UrlErrorKind.InvalidEscape(),
+                        "\(who): invalid escape at offset \(at + i)",
+                        at + i,
+                    ),
                 );
             };
             out.push(UInt8((hi << 4) | lo));
@@ -254,7 +279,11 @@ protected let query_unescape(s: String, who: String, at: Int): Result[String] = 
     let invalid_at = out.borrow_slice((decoded) => first_invalid_utf8(decoded));
     if invalid_at >= 0 then {
         return Result[String].Error(
-            UrlError("\(who): decoded bytes are not valid UTF-8", origins[invalid_at]),
+            UrlError(
+                UrlErrorKind.InvalidUtf8(),
+                "\(who): decoded bytes are not valid UTF-8",
+                origins[invalid_at],
+            ),
         );
     };
     return Result[String].Ok(String.from_bytes(out.into_slice()).unwrap());

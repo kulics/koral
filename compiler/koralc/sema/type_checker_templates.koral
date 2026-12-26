@@ -28,7 +28,10 @@ given TypeChecker {
         let line = self.storage.current_span.start.line;
         self.push_diagnostic(
             "Undefined trait: " + trait_name,
-            SourceSpan(SourceLocation(line, 1, Option[String].None()), SourceLocation(line, 1, Option[String].None())),
+            SourceSpan(
+                SourceLocation(line, 1, Option[String].None()),
+                SourceLocation(line, 1, Option[String].None()),
+            ),
         );
         return false;
     };
@@ -87,8 +90,8 @@ given TypeChecker {
     ): List[TypeParameterDecl] = {
         let mutable copied = List[TypeParameterDecl].new();
         for type_param in type_params then {
-            let mutable constraints = List[Bound].new(capacity = 
-                type_param.constraints.count(),
+            let mutable constraints = List[Bound].new(
+                capacity = type_param.constraints.count(),
             );
             for constraint in type_param.constraints then {
                 constraints.push(self.copied_bound(constraint));
@@ -467,11 +470,8 @@ given TypeChecker {
                     let template_def_id = self.storage.generic_templates.lookup_struct_def_id(
                         base,
                     );
-                    if self.is_std_type(Type.StructureType(template_def_id), "Weak")
-                        and not resolved_args.is_empty() then self.resolve_weak_reference_type(
-                            resolved_args[0],
-                            span,
-                        )
+                    if self.is_std_type(Type.StructureType(template_def_id), "Weak") and not resolved_args.is_empty(
+                    ) then self.resolve_weak_reference_type(resolved_args[0], span)
                     else Type.GenericStruct(template_def_id, resolved_args)
                 }
             },
@@ -492,10 +492,16 @@ given TypeChecker {
                 make_function_type(resolved_params, resolved_return)
             },
             .FixedArray(len, element, span) then {
-                let resolved_element = self.resolve_template_type_node_with_bindings(element, bindings);
+                let resolved_element = self.resolve_template_type_node_with_bindings(
+                    element,
+                    bindings,
+                );
                 if not self.satisfies_foreign_constraint(resolved_element) then {
                     self.push_diagnostic(
-                        self.foreign_constraint_violation_message(resolved_element, "fixed array element type"),
+                        self.foreign_constraint_violation_message(
+                            resolved_element,
+                            "fixed array element type",
+                        ),
                         type_node_span(node),
                     );
                 };
@@ -504,7 +510,9 @@ given TypeChecker {
             .ForeignFunction(param_types, return_type, span) then {
                 let mutable resolved_params = List[Type].new();
                 for pt in param_types then {
-                    resolved_params.push(self.resolve_template_type_node_with_bindings(pt, bindings));
+                    resolved_params.push(
+                        self.resolve_template_type_node_with_bindings(pt, bindings),
+                    );
                 };
                 Type.ForeignFunctionType(
                     types_to_param_entries(resolved_params),
@@ -614,8 +622,8 @@ given TypeChecker {
                 self.storage.generic_templates.extension_methods.insert(key, updated);
             },
             .None() then {
-                let mutable list = List[GenericExtensionMethodTemplate].new(capacity = 
-                    4,
+                let mutable list = List[GenericExtensionMethodTemplate].new(
+                    capacity = 4,
                 );
                 list.push(template);
                 self.storage.generic_templates.extension_methods.insert(key, list);
@@ -650,11 +658,9 @@ given TypeChecker {
             let args = self.receiver_type_args(target_type);
             let mutable is_identity = args.count() == owner_type_params.count();
             if is_identity then {
-                for pair in args.lazy().zip[
-                    TypeParameter,
-                    ListIterator[TypeParameter],
-                    List[TypeParameter],
-                ](owner_type_params) then {
+                for pair in args.lazy().zip[TypeParameter, ListIterator[TypeParameter], List[TypeParameter]](
+                    owner_type_params,
+                ) then {
                     let leaf_matches = when pair.first in {
                         .GenericParameter(name) then name == pair.second.name,
                         _ then false,
@@ -675,15 +681,7 @@ given TypeChecker {
         // carries -- including when the trait object arrives wrapped in a
         // reference modifier.
         when target_type in {
-            .TraitObject(...)
-            or .ReferenceType(_)
-            or .MutableReferenceType(_)
-            or .BorrowedReferenceType(_)
-            or .MutableBorrowedReferenceType(_)
-            or .PointerType(_)
-            or .MutablePointerType(_)
-            or .WeakReferenceType(_)
-            or .MutableWeakReferenceType(_) then {
+            .TraitObject(...) or .ReferenceType(_) or .MutableReferenceType(_) or .BorrowedReferenceType(_) or .MutableBorrowedReferenceType(_) or .PointerType(_) or .MutablePointerType(_) or .WeakReferenceType(_) or .MutableWeakReferenceType(_) then {
                 return List[Type].new();
             },
             _ then {},
@@ -715,8 +713,7 @@ given TypeChecker {
     /// extension and must stay keyed by the modifier.
     trait_extension_template_key(self, target_type: Type): MethodOwner = {
         let effective = when target_type in {
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-            or .MutableBorrowedReferenceType(inner) then when inner in {
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) then when inner in {
                 .TraitObject(...) then inner,
                 _ then target_type,
             },
@@ -929,25 +926,6 @@ given TypeChecker {
             // def_id 要带参数名戳（首参 `self` 是实例方法的判据）。
             self.context().set_param_specs(member.def_id, param_specs);
             let source_def_id = self.context().get_original_def_id(member.def_id) or else member.def_id;
-            // An INHERENT method owns its name: a trait tool copied onto the
-            // type (and a requirement witness -- already reported at the
-            // signature pass) never overwrites the slot. This is what makes
-            // "inherent wins over trait tool methods" hold in every
-            // registration order; the collision report itself happens once, in
-            // `collect_given_signatures`.
-            if not mark_inherent then {
-                let slot_owned = if instance_scoped then self.storage.method_table.instance_is_inherent(
-                    type_key,
-                    member.name,
-                    owner_args,
-                ) else self.storage.method_table.is_inherent(
-                    type_key,
-                    member.name,
-                );
-                if slot_owned then {
-                    continue;
-                };
-            };
             // Registered ONCE, under the owner identity. An instance resolves to
             // its template's declaration and a plain nominal to its own, so this
             // one key already covers every spelling a lookup might use. The
@@ -1133,7 +1111,8 @@ given TypeChecker {
         let inner_type = inner_type_opt or return;
 
         for owner_key in keys then {
-            when self.storage.generic_templates.lookup_extension_method(self.context(), 
+            when self.storage.generic_templates.lookup_extension_method(
+                self.context(),
                 owner_key,
                 method_name,
                 Option[Int].None(),
@@ -1219,7 +1198,8 @@ given TypeChecker {
         };
         let inner_type = inner_type_opt or return;
         for owner_key in keys then {
-            when self.storage.generic_templates.lookup_extension_method(self.context(), 
+            when self.storage.generic_templates.lookup_extension_method(
+                self.context(),
                 owner_key,
                 method_name,
                 Option[Int].None(),
@@ -1483,9 +1463,7 @@ given TypeChecker {
         method_type_args: List[Type],
     ): Void = {
         let normalized_base = when base_type in {
-            .MutableReferenceType(inner) or .ReferenceType(inner) or .BorrowedReferenceType(inner)
-            or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
-            or .MutableWeakReferenceType(inner) then inner,
+            .MutableReferenceType(inner) or .ReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
             _ then base_type,
         };
         if self.contains_generic_parameter(normalized_base) then {

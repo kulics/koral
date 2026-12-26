@@ -98,7 +98,20 @@ given[R: Reader] JsonDecoder[R] {
     };
 
     protected json_failure(self, detail: String, position: Int): Error =
-        self.remember_failure(JsonError(detail, position));
+        self.remember_failure(JsonError(JsonErrorKind.Syntax(), detail, position));
+
+    protected json_kind_failure(
+        self,
+        kind: JsonErrorKind,
+        detail: String,
+        position: Int,
+    ): Error =
+        self.remember_failure(JsonError(kind, detail, position));
+
+    protected json_unexpected_end(self, position: Int): Error =
+        self.remember_failure(
+            JsonError(JsonErrorKind.UnexpectedEnd(), "unexpected end of input", position),
+        );
 
     protected fill_more(self): Result[Bool] = {
         if self.eof then {
@@ -123,11 +136,9 @@ given[R: Reader] JsonDecoder[R] {
             self.eof = true;
             return Result[Bool].Ok(false);
         };
-        push_byte_slice(
-            self.buffer,
-            unsafe { self.read_scratch.borrow_ptr() },
-            n,
-        );
+        push_byte_slice(self.buffer, unsafe {
+            self.read_scratch.borrow_ptr()
+        }, n);
         self.source_bytes_read += n;
         return Result[Bool].Ok(true);
     };
@@ -140,7 +151,9 @@ given[R: Reader] JsonDecoder[R] {
         if remaining == 0 then {
             self.buffer.clear();
         } else {
-            let pointer = unsafe { self.buffer.borrow_ptr() };
+            let pointer = unsafe {
+                self.buffer.borrow_ptr()
+            };
             unsafe {
                 move_memory(pointer, pointer + self.cursor, UInt(remaining));
             };
@@ -166,7 +179,11 @@ given[R: Reader] JsonDecoder[R] {
     protected consume(self): Result[UInt8] = {
         if self.source_position >= self.options.byte_limit then {
             return Result[UInt8].Error(
-                self.json_failure("maximum byte limit exceeded", self.options.byte_limit),
+                self.json_kind_failure(
+                    JsonErrorKind.Limit(),
+                    "maximum byte limit exceeded",
+                    self.options.byte_limit,
+                ),
             );
         };
         when self.peek_offset(0) in {
@@ -177,7 +194,7 @@ given[R: Reader] JsonDecoder[R] {
                     return Result[UInt8].Ok(byte);
                 },
                 .None() then return Result[UInt8].Error(
-                    self.json_failure("unexpected end of input", self.source_position),
+                    self.json_unexpected_end(self.source_position),
                 ),
             },
             .Error(error) then return Result[UInt8].Error(error),
@@ -212,7 +229,7 @@ given[R: Reader] JsonDecoder[R] {
                     let _ = self.consume() or return;
                 },
                 .None() then return Result[Void].Error(
-                    self.json_failure("unexpected end of input", self.source_position),
+                    self.json_unexpected_end(self.source_position),
                 ),
             };
         };
@@ -222,7 +239,8 @@ given[R: Reader] JsonDecoder[R] {
     protected append_string_byte(self, out: List[UInt8]): Result[Void] = {
         if out.count() > self.options.string_byte_limit then {
             return Result[Void].Error(
-                self.json_failure(
+                self.json_kind_failure(
+                    JsonErrorKind.Limit(),
                     "maximum string byte limit exceeded",
                     self.source_position,
                 ),
@@ -238,7 +256,8 @@ given[R: Reader] JsonDecoder[R] {
                 .Some(byte) then {
                     let digit = json_hex_digit(byte) or else {
                         return Result[UInt].Error(
-                            self.json_failure(
+                            self.json_kind_failure(
+                                JsonErrorKind.InvalidUnicodeEscape(),
                                 "invalid unicode escape",
                                 self.source_position,
                             ),
@@ -248,7 +267,7 @@ given[R: Reader] JsonDecoder[R] {
                     let _ = self.consume() or return;
                 },
                 .None() then return Result[UInt].Error(
-                    self.json_failure("unexpected end of input", self.source_position),
+                    self.json_unexpected_end(self.source_position),
                 ),
             };
         };
@@ -259,9 +278,7 @@ given[R: Reader] JsonDecoder[R] {
         let start = self.source_position;
         let b0 = when self.peek_offset(0) or return in {
             .Some(byte) then byte,
-            .None() then return Result[Void].Error(
-                self.json_failure("unexpected end of input", start),
-            ),
+            .None() then return Result[Void].Error(self.json_unexpected_end(start)),
         };
         let mutable width = 0;
         if b0 < UInt8(128) then {
@@ -274,7 +291,11 @@ given[R: Reader] JsonDecoder[R] {
             width = 4;
         } else {
             return Result[Void].Error(
-                self.json_failure("invalid UTF-8 sequence", start),
+                self.json_kind_failure(
+                    JsonErrorKind.InvalidUtf8(),
+                    "invalid UTF-8 sequence",
+                    start,
+                ),
             );
         };
         for i in 1..<width then {
@@ -295,12 +316,20 @@ given[R: Reader] JsonDecoder[R] {
                     };
                     if not valid then {
                         return Result[Void].Error(
-                            self.json_failure("invalid UTF-8 sequence", start + i),
+                            self.json_kind_failure(
+                                JsonErrorKind.InvalidUtf8(),
+                                "invalid UTF-8 sequence",
+                                start + i,
+                            ),
                         );
                     };
                 },
                 .None() then return Result[Void].Error(
-                    self.json_failure("invalid UTF-8 sequence", start + i),
+                    self.json_kind_failure(
+                        JsonErrorKind.InvalidUtf8(),
+                        "invalid UTF-8 sequence",
+                        start + i,
+                    ),
                 ),
             };
         };
@@ -315,7 +344,7 @@ given[R: Reader] JsonDecoder[R] {
         let b0 = when self.peek_offset(0) or return in {
             .Some(byte) then byte,
             .None() then return Result[String].Error(
-                self.json_failure("unexpected end of input", self.source_position),
+                self.json_unexpected_end(self.source_position),
             ),
         };
         let width = if b0 < UInt8(128) then 1
@@ -323,7 +352,11 @@ given[R: Reader] JsonDecoder[R] {
         else if b0 >= UInt8(224) and b0 <= UInt8(239) then 3
         else if b0 >= UInt8(240) and b0 <= UInt8(244) then 4
         else return Result[String].Error(
-            self.json_failure("invalid UTF-8 sequence", self.source_position),
+            self.json_kind_failure(
+                JsonErrorKind.InvalidUtf8(),
+                "invalid UTF-8 sequence",
+                self.source_position,
+            ),
         );
         let bytes = List[UInt8].new(capacity = width);
         bytes.push(b0);
@@ -345,7 +378,8 @@ given[R: Reader] JsonDecoder[R] {
                     };
                     if not valid then {
                         return Result[String].Error(
-                            self.json_failure(
+                            self.json_kind_failure(
+                                JsonErrorKind.InvalidUtf8(),
                                 "invalid UTF-8 sequence",
                                 self.source_position + i,
                             ),
@@ -354,14 +388,22 @@ given[R: Reader] JsonDecoder[R] {
                     bytes.push(byte);
                 },
                 .None() then return Result[String].Error(
-                    self.json_failure("invalid UTF-8 sequence", self.source_position + i),
+                    self.json_kind_failure(
+                        JsonErrorKind.InvalidUtf8(),
+                        "invalid UTF-8 sequence",
+                        self.source_position + i,
+                    ),
                 ),
             };
         };
         return when String.from_bytes(bytes.into_slice()) in {
             .Ok(value) then Result[String].Ok(value),
             .Error(_) then Result[String].Error(
-                self.json_failure("invalid UTF-8 sequence", self.source_position),
+                self.json_kind_failure(
+                    JsonErrorKind.InvalidUtf8(),
+                    "invalid UTF-8 sequence",
+                    self.source_position,
+                ),
             ),
         };
     };
@@ -378,7 +420,7 @@ given[R: Reader] JsonDecoder[R] {
             let byte = when self.peek_offset(0) or return in {
                 .Some(value) then value,
                 .None() then return Result[String].Error(
-                    self.json_failure("unexpected end of input", self.source_position),
+                    self.json_unexpected_end(self.source_position),
                 ),
             };
             if byte == '"' then {
@@ -387,7 +429,11 @@ given[R: Reader] JsonDecoder[R] {
                 return when decoded in {
                     .Ok(value) then Result[String].Ok(value),
                     .Error(_) then Result[String].Error(
-                        self.json_failure("invalid UTF-8 sequence", self.source_position),
+                        self.json_kind_failure(
+                            JsonErrorKind.InvalidUtf8(),
+                            "invalid UTF-8 sequence",
+                            self.source_position,
+                        ),
                     ),
                 };
             };
@@ -405,10 +451,7 @@ given[R: Reader] JsonDecoder[R] {
                 let escaped = when self.peek_offset(0) or return in {
                     .Some(value) then value,
                     .None() then return Result[String].Error(
-                        self.json_failure(
-                            "unexpected end of input",
-                            self.source_position,
-                        ),
+                        self.json_unexpected_end(self.source_position),
                     ),
                 };
                 let escaped_character = self.current_character() or return;
@@ -434,7 +477,11 @@ given[R: Reader] JsonDecoder[R] {
                             'u',
                         ) then {
                             return Result[String].Error(
-                                self.json_failure("invalid unicode escape", escape_at),
+                                self.json_kind_failure(
+                                    JsonErrorKind.InvalidUnicodeEscape(),
+                                    "invalid unicode escape",
+                                    escape_at,
+                                ),
                             );
                         };
                         let _ = self.consume() or return;
@@ -442,7 +489,11 @@ given[R: Reader] JsonDecoder[R] {
                         let low = self.parse_hex4() or return;
                         if low < UInt(56320) or low > UInt(57343) then {
                             return Result[String].Error(
-                                self.json_failure("invalid unicode escape", escape_at),
+                                self.json_kind_failure(
+                                    JsonErrorKind.InvalidUnicodeEscape(),
+                                    "invalid unicode escape",
+                                    escape_at,
+                                ),
                             );
                         };
                         json_utf8_byte(
@@ -453,7 +504,11 @@ given[R: Reader] JsonDecoder[R] {
                         );
                     } else if cp >= UInt(56320) and cp <= UInt(57343) then {
                         return Result[String].Error(
-                            self.json_failure("invalid unicode escape", escape_at),
+                            self.json_kind_failure(
+                                JsonErrorKind.InvalidUnicodeEscape(),
+                                "invalid unicode escape",
+                                escape_at,
+                            ),
                         );
                     } else {
                         json_utf8_byte(cp, out);
@@ -638,13 +693,14 @@ given[R: Reader] JsonDecoder[R] {
         let byte = when self.peek_offset(0) or return in {
             .Some(value) then value,
             .None() then return Result[JsonToken].Error(
-                self.json_failure("unexpected end of input", self.source_position),
+                self.json_unexpected_end(self.source_position),
             ),
         };
         if byte == '[' then {
             if self.frames.count() + 1 > self.options.depth_limit then {
                 return Result[JsonToken].Error(
-                    self.json_failure(
+                    self.json_kind_failure(
+                        JsonErrorKind.Limit(),
                         "maximum nesting depth exceeded",
                         self.source_position,
                     ),
@@ -658,7 +714,8 @@ given[R: Reader] JsonDecoder[R] {
         if byte == '{' then {
             if self.frames.count() + 1 > self.options.depth_limit then {
                 return Result[JsonToken].Error(
-                    self.json_failure(
+                    self.json_kind_failure(
+                        JsonErrorKind.Limit(),
                         "maximum nesting depth exceeded",
                         self.source_position,
                     ),
@@ -696,10 +753,7 @@ given[R: Reader] JsonDecoder[R] {
         };
         let detail = self.current_character() or return;
         return Result[JsonToken].Error(
-            self.json_failure(
-                "unexpected character '\(detail)'",
-                self.source_position,
-            ),
+            self.json_failure("unexpected character '\(detail)'", self.source_position),
         );
     };
 
@@ -739,7 +793,8 @@ given[R: Reader] JsonDecoder[R] {
             if self.root is .Complete() then {
                 if byte is .Some(_) then {
                     return Result[Option[JsonToken]].Error(
-                        self.json_failure(
+                        self.json_kind_failure(
+                            JsonErrorKind.TrailingCharacters(),
                             "trailing characters after JSON value",
                             self.source_position,
                         ),
@@ -751,10 +806,7 @@ given[R: Reader] JsonDecoder[R] {
             if self.frames.count() == 0 then {
                 if byte is .None() then {
                     return Result[Option[JsonToken]].Error(
-                        self.json_failure(
-                            "unexpected end of input",
-                            self.source_position,
-                        ),
+                        self.json_unexpected_end(self.source_position),
                     );
                 };
                 let token = self.parse_value_token() or return;
@@ -765,10 +817,7 @@ given[R: Reader] JsonDecoder[R] {
                 .ArrayFirst() then {
                     if byte is .None() then {
                         return Result[Option[JsonToken]].Error(
-                            self.json_failure(
-                                "unexpected end of input",
-                                self.source_position,
-                            ),
+                            self.json_unexpected_end(self.source_position),
                         );
                     };
                     if byte.unwrap() == ']' then {
@@ -783,10 +832,7 @@ given[R: Reader] JsonDecoder[R] {
                 .ArrayValue() then {
                     if byte is .None() then {
                         return Result[Option[JsonToken]].Error(
-                            self.json_failure(
-                                "unexpected end of input",
-                                self.source_position,
-                            ),
+                            self.json_unexpected_end(self.source_position),
                         );
                     };
                     if byte.unwrap() == ']' then {
@@ -804,10 +850,7 @@ given[R: Reader] JsonDecoder[R] {
                 .ArrayComma() then {
                     if byte is .None() then {
                         return Result[Option[JsonToken]].Error(
-                            self.json_failure(
-                                "unexpected end of input",
-                                self.source_position,
-                            ),
+                            self.json_unexpected_end(self.source_position),
                         );
                     };
                     if byte.unwrap() == ']' then {
@@ -829,10 +872,7 @@ given[R: Reader] JsonDecoder[R] {
                 .ObjectFirst() or .ObjectKey() then {
                     if byte is .None() then {
                         return Result[Option[JsonToken]].Error(
-                            self.json_failure(
-                                "unexpected end of input",
-                                self.source_position,
-                            ),
+                            self.json_unexpected_end(self.source_position),
                         );
                     };
                     if byte.unwrap() == '}' and self.frames[top] is .ObjectFirst() then {
@@ -856,10 +896,7 @@ given[R: Reader] JsonDecoder[R] {
                 .ObjectValue() then {
                     if byte is .None() then {
                         return Result[Option[JsonToken]].Error(
-                            self.json_failure(
-                                "unexpected end of input",
-                                self.source_position,
-                            ),
+                            self.json_unexpected_end(self.source_position),
                         );
                     };
                     return Result[Option[JsonToken]].Ok(
@@ -869,10 +906,7 @@ given[R: Reader] JsonDecoder[R] {
                 .ObjectComma() then {
                     if byte is .None() then {
                         return Result[Option[JsonToken]].Error(
-                            self.json_failure(
-                                "unexpected end of input",
-                                self.source_position,
-                            ),
+                            self.json_unexpected_end(self.source_position),
                         );
                     };
                     if byte.unwrap() == '}' then {
@@ -908,7 +942,7 @@ given[R: Reader] JsonDecoder[R] {
                 );
             },
             .None() then return Result[Option[JsonToken]].Error(
-                self.json_failure("unexpected end of input", self.source_position),
+                self.json_unexpected_end(self.source_position),
             ),
         };
         let _ = self.consume() or return;
@@ -937,10 +971,7 @@ given[R: Reader] JsonDecoder[R] {
                             values.push(self.token_to_value(child) or return);
                         },
                         .None() then return Result[JsonValue].Error(
-                            self.json_failure(
-                                "unexpected end of input",
-                                self.source_position,
-                            ),
+                            self.json_unexpected_end(self.source_position),
                         ),
                     };
                 };
@@ -960,10 +991,7 @@ given[R: Reader] JsonDecoder[R] {
                                 let value = when value_token in {
                                     .Some(item) then self.token_to_value(item) or return,
                                     .None() then return Result[JsonValue].Error(
-                                        self.json_failure(
-                                            "unexpected end of input",
-                                            self.source_position,
-                                        ),
+                                        self.json_unexpected_end(self.source_position),
                                     ),
                                 };
                                 entries.insert(key, value);
@@ -976,10 +1004,7 @@ given[R: Reader] JsonDecoder[R] {
                             ),
                         },
                         .None() then return Result[JsonValue].Error(
-                            self.json_failure(
-                                "unexpected end of input",
-                                self.source_position,
-                            ),
+                            self.json_unexpected_end(self.source_position),
                         ),
                     };
                 };
@@ -996,7 +1021,11 @@ given[R: Reader] JsonDecoder[R] {
         return when token in {
             .Some(value) then self.token_to_value(value),
             .None() then Result[JsonValue].Error(
-                JsonError("unexpected end of input", self.source_position),
+                JsonError(
+                    JsonErrorKind.UnexpectedEnd(),
+                    "unexpected end of input",
+                    self.source_position,
+                ),
             ),
         };
     };
@@ -1051,10 +1080,7 @@ given[R: Reader] JsonDecoder[R] {
 /// Parse complete JSON values with explicit decoder resource ceilings.
 given JsonValue {
     /// Parse one complete RFC 8259 value using caller-selected decoder limits.
-    public parse_with_options(
-        s: String,
-        options: JsonDecodeOptions,
-    ): Result[JsonValue] = {
+    public parse_with_options(s: String, options: JsonDecodeOptions): Result[JsonValue] = {
         let decoder = JsonDecoder[ByteBuffer].new_with_options(
             ByteBuffer.from_string(s),
             options,

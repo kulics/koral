@@ -39,6 +39,65 @@ type mutable MultipartWriter[W: Writer]
 
 **Related types:** [`Writer`](../../modules/io/README.md#trait-writer)
 
+<a id="type-mimeerrorkind"></a>
+### `MimeErrorKind`
+
+Stable categories for MIME value and header parsing failures.
+
+```koral
+type sendable MimeErrorKind { … }
+```
+
+#### Variants
+
+##### `Syntax`
+
+```koral
+Syntax()
+```
+
+##### `InvalidUtf8`
+
+```koral
+InvalidUtf8()
+```
+
+##### `InvalidExtendedValue`
+
+```koral
+InvalidExtendedValue()
+```
+
+##### `InvalidCharset`
+
+```koral
+InvalidCharset()
+```
+
+##### `InvalidBoundary`
+
+```koral
+InvalidBoundary()
+```
+
+##### `MissingHeader`
+
+```koral
+MissingHeader()
+```
+
+##### `State`
+
+```koral
+State()
+```
+
+##### `Other`
+
+```koral
+Other()
+```
+
 <a id="type-mimeerror"></a>
 ### `MimeError`
 
@@ -445,9 +504,19 @@ to_string(self): String
 
 Inspect MIME parsing diagnostics.
 
-**Related types:** [`MimeError`](../../modules/mime/README.md#type-mimeerror), [`String`](../../modules/std/README.md#type-string), [`Int`](../../modules/std/README.md#type-int)
+**Related types:** [`MimeError`](../../modules/mime/README.md#type-mimeerror), [`MimeErrorKind`](../../modules/mime/README.md#type-mimeerrorkind), [`String`](../../modules/std/README.md#type-string), [`Int`](../../modules/std/README.md#type-int)
 
 #### Methods
+
+##### `kind`
+
+Return the stable MIME failure category.
+
+```koral
+kind(self): MimeErrorKind
+```
+
+**Related types:** [`MimeErrorKind`](../../modules/mime/README.md#type-mimeerrorkind)
 
 ##### `detail`
 

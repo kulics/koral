@@ -2073,7 +2073,8 @@ given TypeChecker {
                 };
                 when normalized_right in {
                     .GenericStruct(other_template_def_id, other_args) then {
-                        if template_def_id == other_template_def_id and args.count() == other_args.count() then {
+                        if template_def_id == other_template_def_id and args.count() == other_args.count(
+                        ) then {
                             let mutable same = true;
                             for pair in args.lazy().zip[Type, ListIterator[Type], List[Type]](
                                 other_args,
@@ -2096,7 +2097,8 @@ given TypeChecker {
             .GenericEnum(template_def_id, args) then {
                 when normalized_right in {
                     .GenericEnum(other_template_def_id, other_args) then {
-                        if template_def_id == other_template_def_id and args.count() == other_args.count() then {
+                        if template_def_id == other_template_def_id and args.count() == other_args.count(
+                        ) then {
                             let mutable same = true;
                             for pair in args.lazy().zip[Type, ListIterator[Type], List[Type]](
                                 other_args,
@@ -2557,8 +2559,8 @@ given TypeChecker {
                 for arg in args then {
                     resolved_args.push(self.canonicalize_alias_type(arg));
                 };
-                if self.is_std_type(Type.StructureType(template_def_id), "Weak")
-                    and resolved_args.count() == 1 then {
+                if self.is_std_type(Type.StructureType(template_def_id), "Weak") and resolved_args.count(
+                ) == 1 then {
                     Type.WeakReferenceType(resolved_args[0])
                 } else {
                     Type.GenericStruct(template_def_id, resolved_args)
@@ -2999,7 +3001,14 @@ given TypeChecker {
                 TypedDecl.TypeStructDecl(access, name, List[TypedField].new(), span, id)
             },
             .TypeEnumDecl(access, name, _, is_non_exhaustive, span, id) then {
-                TypedDecl.TypeEnumDecl(access, name, List[TypedEnumCase].new(), is_non_exhaustive, span, id)
+                TypedDecl.TypeEnumDecl(
+                    access,
+                    name,
+                    List[TypedEnumCase].new(),
+                    is_non_exhaustive,
+                    span,
+                    id,
+                )
             },
             .GivenDecl(target_type, members, span) then {
                 let mutable skeleton_members = List[TypedGivenMember].new();
@@ -3540,7 +3549,7 @@ given TypeChecker {
                 Set[UInt].new(),
             ) then {
                 self.push_diagnostic(
-                    "Trait entity method '\(member.name)' conflicts with requirement in trait '\(trait_name)'",
+                    "Ambiguous method '\(member.name)' for type '\(trait_name)' via trait extensions",
                     span,
                 );
                 return false;
@@ -5156,16 +5165,45 @@ given TypeChecker {
                                             self.push_ambiguous_trait_extension_method_diagnostic(
                                                 resolved_target,
                                                 member.name,
-                                                self.storage.current_span,
+                                                unknown_span(),
                                             );
-                                            continue;
-                                        },
-                                        .ToolDefers() then {
                                             continue;
                                         },
                                     };
                                 },
                                 .None() then {},
+                            };
+                            let mutable mut_conflict = false;
+                            for conformance in self.storage.explicit_trait_conformances.iterator(
+                            ) then {
+                                if mut_conflict then {
+                                    continue;
+                                };
+                                if conformance.target_type == resolved_target or self.context(
+                                ).get_layout_key(conformance.target_type) == self.context(
+                                ).get_layout_key(resolved_target) then {
+                                    when self.flattened_trait_tool_methods(
+                                        conformance.trait_name,
+                                    ) in {
+                                        .Ok(tool_methods) then {
+                                            when tool_methods.get(member.name) in {
+                                                .Some(_) then {
+                                                    mut_conflict = true;
+                                                    self.push_ambiguous_trait_extension_method_diagnostic(
+                                                        resolved_target,
+                                                        member.name,
+                                                        unknown_span(),
+                                                    );
+                                                },
+                                                .None() then {},
+                                            };
+                                        },
+                                        .Error(_) then {},
+                                    };
+                                };
+                            };
+                            if mut_conflict then {
+                                continue;
                             };
                         };
                         let should_register_template = if not type_params.is_empty() then true
@@ -5513,14 +5551,14 @@ given TypeChecker {
                             continue;
                         },
                         .Ambiguous() then {
+                            let conflict_span = if owner_type_params.is_empty()
+                            then self.storage.current_span
+                            else unknown_span();
                             self.push_ambiguous_trait_extension_method_diagnostic(
                                 target_type,
                                 m.name,
-                                self.storage.current_span,
+                                conflict_span,
                             );
-                            continue;
-                        },
-                        .ToolDefers() then {
                             continue;
                         },
                     };

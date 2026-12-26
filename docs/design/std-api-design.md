@@ -427,10 +427,9 @@ Koral 走值侧学派：式样是字符串不是对象，与 `to_string`/`parse`
   完成件的便利不进工具块。
 - **横切便利住自由函数**：文本编码层 `read_string`/`write_string`/
   `write_line` 是 std/io 的自由泛型函数（Go `fmt.Fprintln(w, …)` 形），
-  不占 trait 的方法面。载体类型的同名固有方法（`BufWriter.write_string`/
-  `write_line`、`BufReader.read_string` 等）是**优化覆盖**（Go
-  `bufio.Writer.WriteString` 先例；固有×工具=固有优先）。同名撞进方法面
-  即界限被模糊的信号。读写对称线：`write_string`↔`read_string`、
+  不占 trait 的方法面。载体类型不应再声明同名固有方法；同名固有与
+  Tool 方法是声明级歧义，不会静默选择任一方。读写对称线：
+  `write_string`↔`read_string`、
   `write_line`↔`read_line`（读行依赖缓冲，住 `BufReader` 不下放裸 Reader）、
   `write_rune` 不设（罕见，StringBuilder 可凑；`BufReader.read_rune` 留在
   缓冲侧）。

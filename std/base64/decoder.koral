@@ -82,11 +82,10 @@ given[R: Reader] Base64Decoder[R] {
         if self.failure is .Some(failure) then {
             return Result[R].Error(failure.error);
         };
-        if self.decoded_start < self.decoded.count()
-            or self.encoded.count() != 0
-            or self.input_at < self.input_end then {
+        if self.decoded_start < self.decoded.count() or self.encoded.count() != 0 or self.input_at < self.input_end then {
             return Result[R].Error(
                 Base64Error(
+                    Base64ErrorKind.BufferedInput(),
                     "Base64Decoder: buffered data remains",
                     self.source_position,
                 ),
@@ -141,6 +140,7 @@ given[R: Reader] Base64Decoder[R] {
         if self.padding_seen then {
             self.encoded.push(b);
             let error = Base64Error(
+                Base64ErrorKind.UnexpectedPadding(),
                 "Base64Decoder: unexpected data after padding at offset \(self.source_position - 1)",
                 self.source_position - 1,
             );
@@ -175,6 +175,7 @@ given[R: Reader] Base64Decoder[R] {
         };
         if not self.url_safe then {
             let error = Base64Error(
+                Base64ErrorKind.InvalidLength(),
                 "Base64Decoder: length must be a multiple of 4, got \(self.source_position)",
                 self.source_position,
             );
@@ -182,6 +183,7 @@ given[R: Reader] Base64Decoder[R] {
         };
         if self.encoded.count() == 1 then {
             let error = Base64Error(
+                Base64ErrorKind.InvalidLength(),
                 "Base64Decoder: invalid length \(self.source_position): tail group of 1 character",
                 self.source_position,
             );

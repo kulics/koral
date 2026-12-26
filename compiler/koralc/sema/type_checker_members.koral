@@ -332,7 +332,8 @@ given TypeChecker {
         );
         let precise_key = "\(owner_display)#\(args_key)#\(method_name)";
         if self.storage.given_member_def_ids.contains_key(precise_key) then {
-            return self.storage.given_member_def_ids.get(precise_key) or else def_id_invalid();
+            return self.storage.given_member_def_ids.get(precise_key) or else def_id_invalid(
+            );
         };
         let map_key = "\(owner_display)#\(method_name)";
         return self.storage.given_member_def_ids.get(map_key) or else def_id_invalid();
@@ -622,8 +623,10 @@ given TypeChecker {
         when typed.expr_type in {
             .Unknown() then {},
             _ then {
-                let typed_ok = typed.expr_type == param_type
-                    or self.expr_type_coerces_to_default(typed.expr_type, param_type);
+                let typed_ok = typed.expr_type == param_type or self.expr_type_coerces_to_default(
+                    typed.expr_type,
+                    param_type,
+                );
                 if not typed_ok then {
                     self.push_diagnostic_at_span(
                         "Type mismatch: expected \(self.context().type_display_name(param_type)), got \(self.context().type_display_name(typed.expr_type))",
@@ -681,11 +684,9 @@ given TypeChecker {
     /// 档的字面量（整型宽度等）视为合型。
     expr_type_coerces_to_default(self, actual: Type, expected: Type): Bool = {
         return when actual in {
-            .IntType() or .Int8Type() or .Int16Type() or .Int32Type() or .Int64Type()
-            or .UIntType() or .UInt8Type() or .UInt16Type() or .UInt32Type() or .UInt64Type() then {
+            .IntType() or .Int8Type() or .Int16Type() or .Int32Type() or .Int64Type() or .UIntType() or .UInt8Type() or .UInt16Type() or .UInt32Type() or .UInt64Type() then {
                 when expected in {
-                    .IntType() or .Int8Type() or .Int16Type() or .Int32Type() or .Int64Type()
-                    or .UIntType() or .UInt8Type() or .UInt16Type() or .UInt32Type() or .UInt64Type() then true,
+                    .IntType() or .Int8Type() or .Int16Type() or .Int32Type() or .Int64Type() or .UIntType() or .UInt8Type() or .UInt16Type() or .UInt32Type() or .UInt64Type() then true,
                     _ then false,
                 }
             },
@@ -751,13 +752,7 @@ given TypeChecker {
                 .None() then {},
             };
             out.push(
-                TypedParam(
-                    p.name,
-                    p.is_mutable,
-                    resolved,
-                    p.named,
-                    p.default_value,
-                ),
+                TypedParam(p.name, p.is_mutable, resolved, p.named, p.default_value),
             );
         };
         return out;
@@ -771,11 +766,9 @@ given TypeChecker {
         resolved_types: List[Type],
     ): List[TypedParam] = {
         let mutable out = List[TypedParam].new();
-        for pair in params.lazy().zip[
-            Type,
-            ListIterator[Type],
-            List[Type],
-        ](resolved_types) then {
+        for pair in params.lazy().zip[Type, ListIterator[Type], List[Type]](
+            resolved_types,
+        ) then {
             let p = pair.first;
             when p.default_value in {
                 .Some(d) then self.check_declared_default_literal(
@@ -787,13 +780,7 @@ given TypeChecker {
                 .None() then {},
             };
             out.push(
-                TypedParam(
-                    p.name,
-                    p.is_mutable,
-                    (pair.second),
-                    p.named,
-                    p.default_value,
-                ),
+                TypedParam(p.name, p.is_mutable, (pair.second), p.named, p.default_value),
             );
         };
         return out;
@@ -822,13 +809,7 @@ given TypeChecker {
                 .None() then {},
             };
             out.push(
-                TypedParam(
-                    p.name,
-                    p.is_mutable,
-                    resolved,
-                    p.named,
-                    p.default_value,
-                ),
+                TypedParam(p.name, p.is_mutable, resolved, p.named, p.default_value),
             );
         };
         return out;
@@ -900,13 +881,7 @@ given TypeChecker {
                 .None() then {},
             };
             out.push(
-                TypedParam(
-                    p.name,
-                    p.is_mutable,
-                    resolved,
-                    p.named,
-                    p.default_value,
-                ),
+                TypedParam(p.name, p.is_mutable, resolved, p.named, p.default_value),
             );
         };
         return out;
@@ -991,11 +966,7 @@ given TypeChecker {
                 self.surface_named_type(self.resolve_named_type(name, span))
             },
             .Slice(inner, is_mutable, span) then self.slice_window_instance(
-                self.resolve_type_with_self_and_bindings(
-                    inner,
-                    self_type,
-                    bindings,
-                ),
+                self.resolve_type_with_self_and_bindings(inner, self_type, bindings),
                 is_mutable,
                 span,
             ),
@@ -1159,15 +1130,9 @@ given TypeChecker {
                     Type.StructureType(template_def_id),
                     "Weak",
                 ) then {
-                    return self.resolve_weak_reference_type(
-                        resolved_args[0],
-                        span,
-                    );
+                    return self.resolve_weak_reference_type(resolved_args[0], span);
                 };
-                return Type.GenericStruct(
-                    template_def_id,
-                    resolved_args,
-                );
+                return Type.GenericStruct(template_def_id, resolved_args);
             },
             .InferredSelf(span) then self_type,
             .FunctionType(param_types, return_type, span) then {
@@ -1185,10 +1150,17 @@ given TypeChecker {
                 return make_function_type(resolved_params, resolved_ret);
             },
             .FixedArray(len, element, span) then {
-                let resolved_element = self.resolve_type_with_self_and_bindings(element, self_type, bindings);
+                let resolved_element = self.resolve_type_with_self_and_bindings(
+                    element,
+                    self_type,
+                    bindings,
+                );
                 if not self.satisfies_foreign_constraint(resolved_element) then {
                     self.push_diagnostic(
-                        self.foreign_constraint_violation_message(resolved_element, "fixed array element type"),
+                        self.foreign_constraint_violation_message(
+                            resolved_element,
+                            "fixed array element type",
+                        ),
                         type_node_span(node),
                     );
                 };
@@ -1197,11 +1169,17 @@ given TypeChecker {
             .ForeignFunction(param_types, return_type, span) then {
                 let mutable resolved_params = List[Type].new();
                 for pt in param_types then {
-                    resolved_params.push(self.resolve_type_with_self_and_bindings(pt, self_type, bindings));
+                    resolved_params.push(
+                        self.resolve_type_with_self_and_bindings(pt, self_type, bindings),
+                    );
                 };
                 Type.ForeignFunctionType(
                     types_to_param_entries(resolved_params),
-                    self.resolve_type_with_self_and_bindings(return_type, self_type, bindings),
+                    self.resolve_type_with_self_and_bindings(
+                        return_type,
+                        self_type,
+                        bindings,
+                    ),
                 )
             },
             // `sendable` 前缀限定只属于函数类型；trait object 的 sendable 由
@@ -1461,9 +1439,9 @@ given TypeChecker {
     ): Void = {
         when node in {
             .Identifier(name, span) then {
-                if bound.contains_key(name) or self.storage.current_scope.is_generic_param(name) or self.storage.current_scope.is_local_type_binding(
+                if bound.contains_key(name) or self.storage.current_scope.is_generic_param(
                     name,
-                ) then {
+                ) or self.storage.current_scope.is_local_type_binding(name) then {
                     return;
                 };
                 let resolved = self.resolve_type(node);
@@ -1478,9 +1456,9 @@ given TypeChecker {
                 for arg in args then {
                     self.collect_signature_named_uses(arg, bound, out);
                 };
-                if bound.contains_key(base) or self.storage.current_scope.is_generic_param(base) or self.storage.current_scope.is_local_type_binding(
+                if bound.contains_key(base) or self.storage.current_scope.is_generic_param(
                     base,
-                ) then {
+                ) or self.storage.current_scope.is_local_type_binding(base) then {
                     return;
                 };
                 // 基名可能是别名到具体型（Generic 形的基名带实参时通常
@@ -1498,8 +1476,7 @@ given TypeChecker {
                     .None() then {},
                 };
             },
-            .Reference(inner, _, _) or .BorrowedReference(inner, _, _) or .Pointer(inner, _, _)
-            or .Slice(inner, _, _) or .WeakReference(inner, _, _) or .FixedArray(_, inner, _) then {
+            .Reference(inner, _, _) or .BorrowedReference(inner, _, _) or .Pointer(inner, _, _) or .Slice(inner, _, _) or .WeakReference(inner, _, _) or .FixedArray(_, inner, _) then {
                 self.collect_signature_named_uses(inner, bound, out);
             },
             .FunctionType(params, ret, _) or .ForeignFunction(params, ret, _) then {
@@ -1508,7 +1485,11 @@ given TypeChecker {
                 };
                 self.collect_signature_named_uses(ret, bound, out);
             },
-            .SendableQualified(inner) then self.collect_signature_named_uses(inner, bound, out),
+            .SendableQualified(inner) then self.collect_signature_named_uses(
+                inner,
+                bound,
+                out,
+            ),
             .InferredSelf(_) then {},
         };
     };
@@ -1572,9 +1553,17 @@ given TypeChecker {
             let mutable signature_named_uses = List[SignatureNamedUse].new();
             let empty_bound = Dict[String, Type].new();
             for p in m.params then {
-                self.collect_signature_named_uses(p.type_name, empty_bound, signature_named_uses);
+                self.collect_signature_named_uses(
+                    p.type_name,
+                    empty_bound,
+                    signature_named_uses,
+                );
             };
-            self.collect_signature_named_uses(m.return_type, empty_bound, signature_named_uses);
+            self.collect_signature_named_uses(
+                m.return_type,
+                empty_bound,
+                signature_named_uses,
+            );
             self.storage.trait_signature_named_uses.insert(
                 "trait#\(trait_def_id.id)#\(m.name)",
                 signature_named_uses,
@@ -1619,8 +1608,7 @@ given TypeChecker {
         let mutable out = List[TypedGivenMember].new(capacity = members.count());
         let is_trait_tool_target = when target_type in {
             .TraitObject(...) then true,
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-            or .MutableBorrowedReferenceType(inner) then inner is .TraitObject(...),
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) then inner is .TraitObject(...),
             _ then false,
         };
         let is_trait_tool_declaration = type_params.is_empty() and is_trait_tool_target and conformance_trait_name is .None();
@@ -1649,8 +1637,8 @@ given TypeChecker {
                         "Self",
                     ) in {
                         .Some(existing) then {
-                            let mutable copied = List[GenericConstraintBound].new(capacity = 
-                                existing.count(),
+                            let mutable copied = List[GenericConstraintBound].new(
+                                capacity = existing.count(),
                             );
                             for constraint in existing then {
                                 copied.push(constraint);
@@ -1743,7 +1731,8 @@ given TypeChecker {
             // used to skip this path and be copied per conformance instead --
             // which left the tool with no instantiation entry whenever an
             // inherent method owned the name on the receiver.
-            let should_retain_template_body = is_generic_given_target or not m.type_params.is_empty();
+            let should_retain_template_body = is_generic_given_target or not m.type_params.is_empty(
+            );
             let skip_template_typed_body_boxing = self.skip_template_typed_body_boxing_debug_enabled(
             );
             let should_store_checked_body = (retain_checked_template_bodies or should_retain_template_body) and not (skip_template_typed_body_boxing and should_retain_template_body);
@@ -1756,8 +1745,7 @@ given TypeChecker {
                 Type.GenericParameter("Self")
             } else {
                 when target_type in {
-                    .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-                    or .MutableBorrowedReferenceType(inner) then inner,
+                    .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) then inner,
                     _ then target_type,
                 }
             };
@@ -1830,7 +1818,11 @@ given TypeChecker {
                     defer {
                         self.storage.current_scope = prev_scope;
                     };
-                    let raw_result = self.check_expr_scoped_ref(b, .Some(ret), method_scope);
+                    let raw_result = self.check_expr_scoped_ref(
+                        b,
+                        .Some(ret),
+                        method_scope,
+                    );
                     // A method body's value is adapted like a free function's
                     // body (see type_checker_decls): an implicit upcast in
                     // `= make()` position is the same conversion everywhere.
@@ -2124,11 +2116,9 @@ given TypeChecker {
         if left.type_args.count() != right.type_args.count() then {
             return false;
         };
-        for pair in left.type_args.lazy().zip[
-            Type,
-            ListIterator[Type],
-            List[Type],
-        ](right.type_args) then {
+        for pair in left.type_args.lazy().zip[Type, ListIterator[Type], List[Type]](
+            right.type_args,
+        ) then {
             if self.context().type_display_name((pair.first)) != self.context().type_display_name(
                 (pair.second),
             ) then {
@@ -2295,39 +2285,6 @@ given TypeChecker {
                             already_present = true;
                         };
                     };
-                    // (b') an INHERENT method owns its name (guide: "Inherent
-                    // type methods win over trait tool methods"). Copying the
-                    // tool anyway gives the type two bodies answering to one
-                    // name -- the materialized copy and the inherent method --
-                    // and the emitted symbol is named for the slot, so the
-                    // winner became a registration-order accident.
-                    if not already_present and self.storage.method_table.is_inherent(
-                        self.extension_template_key(target_type),
-                        tool_name,
-                    ) then {
-                        already_present = true;
-                    };
-                    // (c) already materialized for this target. Swift's
-                    // `concreteExtensionMethods` is `[typeName: [methodName: Symbol]]`
-                    // — one symbol per (type, method name), later writes overwrite.
-                    // This path materializes parent-trait tools too, so without this
-                    // a tool inherited via two traits lands twice and later lookup
-                    // reports it as ambiguous.
-                    if not already_present then {
-                        let type_key = self.extension_template_key(target_type);
-                        when self.storage.generic_templates.extension_methods.get(
-                            type_key,
-                        ) in {
-                            .Some(existing_templates) then {
-                                for template_ref in existing_templates then {
-                                    if template_ref.method.name == tool_name then {
-                                        already_present = true;
-                                    };
-                                };
-                            },
-                            .None() then {},
-                        };
-                    };
                     if already_present then {
                         continue;
                     };
@@ -2360,9 +2317,7 @@ given TypeChecker {
                                 source_method.def_id,
                             );
                             if source_method.is_unsafe then {
-                                self.context().record_unsafe_def(
-                                    materialized_method_id,
-                                );
+                                self.context().record_unsafe_def(materialized_method_id);
                             };
                             let materialized_method = GivenMember(
                                 source_method.name,
@@ -2406,23 +2361,52 @@ given TypeChecker {
                             let materialize_owner_args = self.context().method_owner_and_args(
                                 target_type,
                             ).second;
-                            let materialize_scope = if type_params.is_empty()
-                                and not materialize_owner_args.is_empty() then {
+                            let materialize_scope = if type_params.is_empty() and not materialize_owner_args.is_empty(
+                            ) then {
                                 MethodScope.Instance(materialize_owner_args)
                             } else {
                                 MethodScope.Family()
                             };
-                            let _ = self.storage.method_table.declare_method(
+                            let tool_verdict = self.storage.method_table.declare_method(
                                 MethodDeclRecord(
                                     self.extension_template_key(target_type),
                                     tool_name,
                                     materialize_scope,
                                     MethodDeclKind.Tool(
-                                        self.trait_def_id_of(trait_name) or else DefId(UInt(0)),
+                                        self.trait_def_id_of(trait_name) or else DefId(
+                                            UInt(0),
+                                        ),
                                     ),
                                     source_method.def_id,
                                 ),
                             );
+                            when tool_verdict in {
+                                .Some(conflict) then {
+                                    when conflict in {
+                                        .Ambiguous() then {
+                                            let conflict_span = if not type_params.is_empty(
+                                            ) then unknown_span()
+                                            else self.storage.current_span;
+                                            self.push_ambiguous_trait_extension_method_diagnostic(
+                                                target_type,
+                                                tool_name,
+                                                conflict_span,
+                                            );
+                                            continue;
+                                        },
+                                        .Duplicate() then {
+                                            self.push_diagnostic(
+                                                self.duplicate_definition_message(
+                                                    tool_name,
+                                                ),
+                                                self.storage.current_span,
+                                            );
+                                            continue;
+                                        },
+                                    };
+                                },
+                                .None() then {},
+                            };
                             // Two distinct roles, and Swift keeps them apart:
                             //
                             //  *SCOPE. `TypeCheckerPasses` opens the member scope by
@@ -2640,11 +2624,9 @@ given TypeChecker {
             self.storage.module_path,
         ) in {
             .Some(info) then {
-                for pair in info.type_params.lazy().zip[
-                    Type,
-                    ListIterator[Type],
-                    List[Type],
-                ](resolved_trait_args) then {
+                for pair in info.type_params.lazy().zip[Type, ListIterator[Type], List[Type]](
+                    resolved_trait_args,
+                ) then {
                     bindings.insert((pair.first), (pair.second));
                 };
             },

@@ -13,10 +13,7 @@ protected let csv_continuation_byte(value: UInt8): Bool =
     UInt(value) >= UInt(128) and UInt(value) <= UInt(191);
 
 /// Return the original source position of the first invalid UTF-8 byte, or -1.
-protected let csv_invalid_utf8_position(
-    bytes: []UInt8,
-    positions: []Int,
-): Int = {
+protected let csv_invalid_utf8_position(bytes: []UInt8, positions: []Int): Int = {
     let mutable i = 0;
     let count = bytes.count();
     while i < count then {
@@ -136,6 +133,7 @@ given[R: Reader] CsvReader[R] {
         if self.buffer_at != self.buffer_end or self.record_raw.count() != 0 then {
             return Result[R].Error(
                 CsvError(
+                    CsvErrorKind.BufferedInput(),
                     "CsvReader: buffered input remains",
                     self.source_position,
                 ),
@@ -152,9 +150,7 @@ given[R: Reader] CsvReader[R] {
     public into_parts(self): Pair[R, []UInt8] = {
         let inner = self.inner_ref();
         let input_count = self.buffer_end - self.buffer_at;
-        let remaining = ByteBuffer.new(
-            capacity = self.record_raw.count() + input_count,
-        );
+        let remaining = ByteBuffer.new(capacity = self.record_raw.count() + input_count);
         self.record_raw.borrow_slice((window) => remaining.write(from = window)).unwrap();
         if input_count > 0 then {
             self.buffer.borrow_slice(
@@ -179,7 +175,29 @@ given[R: Reader] CsvReader[R] {
 
     protected syntax_failure(self, detail: String, position: Int): Error =
         self.remember_failure(
-            CsvError("\(self.diagnostic_prefix): \(detail)", position),
+            CsvError(
+                CsvErrorKind.Syntax(),
+                "\(self.diagnostic_prefix): \(detail)",
+                position,
+            ),
+        );
+
+    protected limit_failure(self, detail: String, position: Int): Error =
+        self.remember_failure(
+            CsvError(
+                CsvErrorKind.Limit(),
+                "\(self.diagnostic_prefix): \(detail)",
+                position,
+            ),
+        );
+
+    protected invalid_utf8_failure(self, detail: String, position: Int): Error =
+        self.remember_failure(
+            CsvError(
+                CsvErrorKind.InvalidUtf8(),
+                "\(self.diagnostic_prefix): \(detail)",
+                position,
+            ),
         );
 
     protected fill(self): Result[Void] = {
@@ -247,7 +265,7 @@ given[R: Reader] CsvReader[R] {
         self.record_bytes += 1;
         if self.record_bytes > self.options.max_record_bytes then {
             return Result[Void].Error(
-                self.syntax_failure(
+                self.limit_failure(
                     "record exceeds \(self.options.max_record_bytes) byte limit",
                     self.source_position - 1,
                 ),
@@ -259,7 +277,7 @@ given[R: Reader] CsvReader[R] {
     protected append_field_byte(self, value: UInt8, position: Int): Result[Void] = {
         if self.field_bytes.count() + 1 > self.options.max_field_bytes then {
             return Result[Void].Error(
-                self.syntax_failure(
+                self.limit_failure(
                     "field exceeds \(self.options.max_field_bytes) byte limit",
                     position,
                 ),
@@ -273,7 +291,7 @@ given[R: Reader] CsvReader[R] {
     protected finish_field(self): Result[Void] = {
         if self.fields.count() + 1 > self.options.max_fields then {
             return Result[Void].Error(
-                self.syntax_failure(
+                self.limit_failure(
                     "record exceeds \(self.options.max_fields) field limit",
                     self.source_position - 1,
                 ),
@@ -286,7 +304,7 @@ given[R: Reader] CsvReader[R] {
         );
         if invalid >= 0 then {
             return Result[Void].Error(
-                self.syntax_failure("invalid UTF-8 at offset \(invalid)", invalid),
+                self.invalid_utf8_failure("invalid UTF-8 at offset \(invalid)", invalid),
             );
         };
         let text = self.field_bytes.borrow_slice(
@@ -302,7 +320,7 @@ given[R: Reader] CsvReader[R] {
         self.finish_field() or return;
         if self.records_read >= self.options.max_records then {
             return Result[List[String]].Error(
-                self.syntax_failure(
+                self.limit_failure(
                     "stream exceeds \(self.options.max_records) record limit",
                     self.record_position,
                 ),
@@ -329,9 +347,7 @@ given[R: Reader] CsvReader[R] {
         };
         if self.eof and not self.record_started then {
             self.finished = true;
-            return Result[Option[List[String]]].Ok(
-                Option[List[String]].None(),
-            );
+            return Result[Option[List[String]]].Ok(Option[List[String]].None());
         };
         let delimiter = self.delimiter_byte();
         let quote = self.quote_byte();

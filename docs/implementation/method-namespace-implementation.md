@@ -14,7 +14,8 @@
   泛型/非泛型/intrinsic 成员循环，外加 `.givenTraitDecl` 的 **skip 分支**。
 
 kind 判定：无 trait = `Inherent`；trait 声明了该成员 = `Requirement(trait)`；
-trait 未声明（工具副本、conformance helper）= `Tool`——工具行永不占名。
+trait 未声明（工具副本、conformance helper）= `Tool`。Tool 与 Inherent /
+Requirement 同名且 scope 重叠时报告 `Ambiguous`；Tool × Tool 可共存。
 
 **2026-12-05 收口**：裸泛型构造器 `given Box { ... }` 在两编译器的
 signature/body 两条语义入口都立即拒绝。它既不是 concrete instance，也没有

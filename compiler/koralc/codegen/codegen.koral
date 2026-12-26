@@ -111,12 +111,10 @@ public type mutable CodeGen(
     protected mutable current_owner_callable_c_name_cache: Dict[String, String],
     // exact owner -> logical name -> (global traversal ordinal, emitted name)
     // The ordinal preserves the old global scan's last-match-wins behavior.
-    protected mutable fallback_method_names_by_exact_owner:
-        Dict[MethodOwner, Dict[String, Pair[Int, String]]],
+    protected mutable fallback_method_names_by_exact_owner: Dict[MethodOwner, Dict[String, Pair[Int, String]]],
     // Keep base-owner matches separate: an exact `ref Foo` entry is not a
     // base-owner match for `mutref (ref Foo)`.
-    protected mutable fallback_method_names_by_base_owner:
-        Dict[MethodOwner, Dict[String, Pair[Int, String]]],
+    protected mutable fallback_method_names_by_base_owner: Dict[MethodOwner, Dict[String, Pair[Int, String]]],
 
     // ── DefId 反查索引 ────────────────────────────────────────────────────
     // codegen 里多处需要「给定 DefId 找回 globals 里的声明」。原先每次调用都全量
@@ -313,7 +311,8 @@ given CodeGen {
 
     public generated_tu_function_units(self): List[Pair[String, String]] = {
         let mutable units = List[Pair[String, String]].new();
-        let buffers = self.direct_generated_tu_buffers or else Dict[String, CodegenBuffer].new();
+        let buffers = self.direct_generated_tu_buffers or else Dict[String, CodegenBuffer].new(
+        );
         for pair in buffers then {
             units.push(Pair[String, String](pair.first, pair.second.to_string()));
         };
@@ -414,7 +413,9 @@ given CodeGen {
         let template_def_id = self.context.get_template_def_id(def_id);
         let template_name = self.context.get_template_name(def_id) or else {
             self.context.get_template_name(template_def_id) or else {
-                self.context.get_name(template_def_id) or else def_id_spelling(template_def_id)
+                self.context.get_name(template_def_id) or else def_id_spelling(
+                    template_def_id,
+                )
             }
         };
         let args_opt = self.context.get_type_arguments(def_id);
@@ -436,10 +437,13 @@ given CodeGen {
         when self.context.lookup_type(def_id) in {
             .Some(mapped) then {
                 when mapped in {
-                    .GenericStruct(mapped_template_def_id, mapped_args) or
-                    .GenericEnum(mapped_template_def_id, mapped_args) then {
-                        let mapped_template_name = self.context.get_template_name(mapped_template_def_id) or else {
-                            self.context.get_name(mapped_template_def_id) or else def_id_spelling(mapped_template_def_id)
+                    .GenericStruct(mapped_template_def_id, mapped_args) or .GenericEnum(mapped_template_def_id, mapped_args) then {
+                        let mapped_template_name = self.context.get_template_name(
+                            mapped_template_def_id,
+                        ) or else {
+                            self.context.get_name(mapped_template_def_id) or else def_id_spelling(
+                                mapped_template_def_id,
+                            )
                         };
                         let mutable arg_keys = List[String].new();
                         for arg in mapped_args then {
@@ -486,7 +490,9 @@ given CodeGen {
             };
             return self.sanitize_codegen_identifier(key.to_string());
         };
-        if self.context.is_generic_instantiation(def_id) or self.context.get_template_def_id(def_id).is_valid() then {
+        if self.context.is_generic_instantiation(def_id) or self.context.get_template_def_id(
+            def_id,
+        ).is_valid() then {
             return when self.canonical_generic_layout_name(def_id) in {
                 .Some(key) then self.sanitize_codegen_identifier(key),
                 .None() then self.sanitize_codegen_identifier(
@@ -495,20 +501,24 @@ given CodeGen {
             };
         };
         return self.c_identifier_opt(def_id) or else self.sanitize_codegen_identifier(
-                self.context.get_name(def_id) or else "T_\(def_id.id)",
-            );
+            self.context.get_name(def_id) or else "T_\(def_id.id)",
+        );
     };
 
     c_name_for_def_id(self, def_id: DefId): String = {
-        if self.context.is_generic_instantiation(def_id) or self.context.get_template_def_id(def_id).is_valid() then {
+        if self.context.is_generic_instantiation(def_id) or self.context.get_template_def_id(
+            def_id,
+        ).is_valid() then {
             return self.nominal_layout_c_identifier(def_id);
         };
         return when self.c_identifier_opt(def_id) in {
             .Some(name) then name,
-            .None() then self.context.get_cname(def_id) or else when self.context.get_name(def_id) in {
-                    .Some(name) then self.sanitize_codegen_identifier(name),
-                    .None() then "T_\(def_id.id)",
-                },
+            .None() then self.context.get_cname(def_id) or else when self.context.get_name(
+                def_id,
+            ) in {
+                .Some(name) then self.sanitize_codegen_identifier(name),
+                .None() then "T_\(def_id.id)",
+            },
         };
     };
 
@@ -598,9 +608,8 @@ given CodeGen {
                         self.concretize_codegen_type(entry.param_type),
                     );
                 };
-                Type.ForeignFunctionType(types_to_param_entries(
-                    concrete_param_types,
-                    ),
+                Type.ForeignFunctionType(
+                    types_to_param_entries(concrete_param_types),
                     self.concretize_codegen_type(return_type_ref),
                 )
             },
@@ -633,8 +642,7 @@ given CodeGen {
     trait_name_of_trait_type(self, trait_type: Type): String = {
         return when trait_type in {
             .ReferenceType(inner_ref) then self.trait_name_of_trait_type(inner_ref),
-            .MutableReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref)
-            or .MutableBorrowedReferenceType(inner_ref) then self.trait_name_of_trait_type(
+            .MutableReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref) or .MutableBorrowedReferenceType(inner_ref) then self.trait_name_of_trait_type(
                 inner_ref,
             ),
             .WeakReferenceType(inner_ref) then self.trait_name_of_trait_type(inner_ref),
@@ -720,9 +728,8 @@ given CodeGen {
                         self.apply_codegen_type_bindings(entry.param_type, bindings),
                     );
                 };
-                Type.ForeignFunctionType(types_to_param_entries(
-                    bound_param_types,
-                    ),
+                Type.ForeignFunctionType(
+                    types_to_param_entries(bound_param_types),
                     self.apply_codegen_type_bindings(return_type_ref, bindings),
                 )
             },
@@ -888,7 +895,10 @@ given CodeGen {
                     return_type_ref,
                     receiver_bindings,
                 );
-                Type.ForeignFunctionType(types_to_param_entries(bound_param_types), bound_return_type)
+                Type.ForeignFunctionType(
+                    types_to_param_entries(bound_param_types),
+                    bound_return_type,
+                )
             },
             _ then fn_type,
         };
@@ -910,16 +920,17 @@ given CodeGen {
 
     function_type_param_count(self, fn_type: Type): Int = {
         return when fn_type in {
-            .FunctionType(fn_params, _, _) or .ForeignFunctionType(fn_params, _) then fn_params.count(),
+            .FunctionType(fn_params, _, _) or .ForeignFunctionType(fn_params, _) then fn_params.count(
+            ),
             _ then 0,
         };
     };
 
     function_type_param_type(self, fn_type: Type, index: Int): Option[Type] = {
         return when fn_type in {
-            .FunctionType(fn_params, _, _) or .ForeignFunctionType(fn_params, _) then if index < fn_params.count() then Option[Type].Some(
-                (fn_params[index]).param_type,
-            ) else Option[Type].None(),
+            .FunctionType(fn_params, _, _) or .ForeignFunctionType(fn_params, _) then if index < fn_params.count(
+            ) then Option[Type].Some((fn_params[index]).param_type)
+            else Option[Type].None(),
             _ then Option[Type].None(),
         };
     };
@@ -1300,9 +1311,7 @@ given CodeGen {
         };
 
         let receiver_base_type = when concrete_receiver_type in {
-            .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref)
-            or .MutableBorrowedReferenceType(inner_ref) or .WeakReferenceType(inner_ref)
-            or .MutableWeakReferenceType(inner_ref) then inner_ref,
+            .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref) or .MutableBorrowedReferenceType(inner_ref) or .WeakReferenceType(inner_ref) or .MutableWeakReferenceType(inner_ref) then inner_ref,
             _ then concrete_receiver_type,
         };
         let receiver_base_key = self.receiver_owner(receiver_base_type);
@@ -1320,9 +1329,7 @@ given CodeGen {
                     receiver_param_type,
                 );
                 let param_base_type = when concrete_param_type in {
-                    .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref)
-                    or .BorrowedReferenceType(inner_ref) or .MutableBorrowedReferenceType(inner_ref)
-                    or .WeakReferenceType(inner_ref) or .MutableWeakReferenceType(inner_ref) then inner_ref,
+                    .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref) or .MutableBorrowedReferenceType(inner_ref) or .WeakReferenceType(inner_ref) or .MutableWeakReferenceType(inner_ref) then inner_ref,
                     _ then concrete_param_type,
                 };
                 self.receiver_owner(param_base_type) == receiver_base_key
@@ -1387,8 +1394,8 @@ given CodeGen {
                 let def_id = DefId(id);
                 when self.context.get_name(def_id) in {
                     .Some(found_name) then {
-                        let mutable bucket = self.def_ids_by_name.get(found_name)
-                            or else List[UInt].new();
+                        let mutable bucket = self.def_ids_by_name.get(found_name) or else List[UInt].new(
+                        );
                         bucket.push(id);
                         self.def_ids_by_name.insert(found_name, bucket);
                     },
@@ -1465,10 +1472,7 @@ given CodeGen {
             .Some(function_type) then {
                 when self.receiver_owner_type_from_function_type(function_type) in {
                     .Some(owner_type) then {
-                        self.method_owner_type_cache.insert(
-                            method_def_id.id,
-                            owner_type,
-                        );
+                        self.method_owner_type_cache.insert(method_def_id.id, owner_type);
                         return Option[Type].Some(owner_type);
                     },
                     .None() then {},
@@ -1502,9 +1506,7 @@ given CodeGen {
             self.concretize_codegen_type(t),
         );
         let base_type = when concrete_type in {
-            .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref)
-            or .MutableBorrowedReferenceType(inner_ref) or .WeakReferenceType(inner_ref)
-            or .MutableWeakReferenceType(inner_ref) then inner_ref,
+            .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref) or .MutableBorrowedReferenceType(inner_ref) or .WeakReferenceType(inner_ref) or .MutableWeakReferenceType(inner_ref) then inner_ref,
             _ then concrete_type,
         };
         return self.receiver_owner(base_type);
@@ -1661,13 +1663,13 @@ given CodeGen {
         let base_key = self.owner_base_lookup_key(concrete);
         let entry = Pair[Int, String](ordinal, method_name);
 
-        let mutable exact_bucket =
-            exact_index.get(exact_key) or else Dict[String, Pair[Int, String]].new();
+        let mutable exact_bucket = exact_index.get(exact_key) or else Dict[String, Pair[Int, String]].new(
+        );
         exact_bucket.insert(method_name, entry);
         exact_index.insert(exact_key, exact_bucket);
 
-        let mutable base_bucket =
-            base_index.get(base_key) or else Dict[String, Pair[Int, String]].new();
+        let mutable base_bucket = base_index.get(base_key) or else Dict[String, Pair[Int, String]].new(
+        );
         base_bucket.insert(method_name, entry);
         base_index.insert(base_key, base_bucket);
     };
@@ -1739,6 +1741,12 @@ given CodeGen {
                         continue;
                     };
                     if self.owner_types_match(candidate_owner, owner_type) then {
+                        when self.context.get_cname(entry.first) in {
+                            .Some(candidate_c_name) then {
+                                return Option[String].Some(candidate_c_name);
+                            },
+                            .None() then {},
+                        };
                         let owner_c_name = self.emitted_type_c_name_fallback(owner_type);
                         return Option[String].Some(
                             self.compose_method_c_name(
@@ -1748,15 +1756,16 @@ given CodeGen {
                         );
                     };
                 };
-                let mutable selected_match =
-                    self.indexed_fallback_method_name(owner_type, method_name);
+                let mutable selected_match = self.indexed_fallback_method_name(
+                    owner_type,
+                    method_name,
+                );
                 when helper_method_name_opt in {
                     .Some(helper_method_name) then {
-                        let helper_match =
-                            self.indexed_fallback_method_name(
-                                owner_type,
-                                helper_method_name,
-                            );
+                        let helper_match = self.indexed_fallback_method_name(
+                            owner_type,
+                            helper_method_name,
+                        );
                         when helper_match in {
                             .Some(helper_entry) then {
                                 when selected_match in {
@@ -1946,10 +1955,10 @@ given CodeGen {
         let mutable enum_cases = Dict[UInt, List[TypedEnumCase]].new();
         let mutable foreign_fns = Set[UInt].new();
         let mutable foreign_vars = Set[UInt].new();
-        let mutable fallback_exact_methods =
-            Dict[MethodOwner, Dict[String, Pair[Int, String]]].new();
-        let mutable fallback_base_methods =
-            Dict[MethodOwner, Dict[String, Pair[Int, String]]].new();
+        let mutable fallback_exact_methods = Dict[MethodOwner, Dict[String, Pair[Int, String]]].new(
+        );
+        let mutable fallback_base_methods = Dict[MethodOwner, Dict[String, Pair[Int, String]]].new(
+        );
         let mutable fallback_ordinal = 0;
 
         for global in self.program.globals then {
@@ -1990,8 +1999,9 @@ given CodeGen {
                 .Function(identifier, _, _, _) then {
                     when self.method_owner_type(identifier.def_id) in {
                         .Some(candidate_owner) then {
-                            let logical_name =
-                                self.callable_logical_name(identifier.def_id);
+                            let logical_name = self.callable_logical_name(
+                                identifier.def_id,
+                            );
                             self.index_fallback_method_name(
                                 fallback_exact_methods,
                                 fallback_base_methods,
@@ -2022,12 +2032,48 @@ given CodeGen {
     index_foreign_type_symbol(self, identifier: Symbol, out: Set[UInt]): Void = {
         out.insert(identifier.def_id.id);
         when identifier.symbol_type in {
-            .StructureType(type_def_id) or .OpaqueType(type_def_id) or .EnumType(type_def_id) then out.insert(type_def_id.id),
+            .StructureType(type_def_id) or .OpaqueType(type_def_id) or .EnumType(type_def_id) then out.insert(
+                type_def_id.id,
+            ),
             _ then {},
         };
     };
 
     callable_c_name(self, symbol: Symbol): String = {
+        // Constructor overloads must be distinguished by their nominal owner.
+        // Several private types expose `new`; a bare mangled name such as
+        // `_f1765_new` collides across owners and cannot be a C ABI spelling.
+        when self.concrete_callable_info(symbol.def_id) in {
+            .Some(info) then when info.owner_type in {
+                .Some(owner_type) then {
+                    if info.logical_name == "new" then {
+                        let owner_c_name = self.emitted_type_c_name_fallback(owner_type);
+                        return self.compose_method_c_name(owner_c_name, "new");
+                    };
+                },
+                .None() then {},
+            },
+            .None() then {},
+        };
+        let is_private_method = when self.context.get_access(symbol.def_id) in {
+            .Some(access) then access is .Private(),
+            .None() then false,
+        };
+        if is_private_method and not self.is_foreign_function_def_id(symbol.def_id) and not self.context.has_declared_cname(
+            symbol.def_id,
+        ) then {
+            when self.method_owner_type(symbol.def_id) in {
+                .Some(_) then {
+                    when self.context.get_c_identifier(symbol.def_id) in {
+                        .Some(derived_c_name) then {
+                            return derived_c_name;
+                        },
+                        .None() then {},
+                    };
+                },
+                .None() then {},
+            };
+        };
         when self.current_function_owner_type in {
             .Some(owner_type) then {
                 when self.extract_helper_method_name_from_symbol(
@@ -2086,10 +2132,14 @@ given CodeGen {
                 .Some(resolved_symbol) then self.callable_c_name(resolved_symbol),
                 .None() then when self.fallback_current_owner_method_c_name(symbol) in {
                     .Some(name) then name,
-                    .None() then self.callable_c_name_cache.get(symbol.def_id.id) or else self.compute_callable_c_name_uncached(symbol),
+                    .None() then self.callable_c_name_cache.get(symbol.def_id.id) or else self.compute_callable_c_name_uncached(
+                        symbol,
+                    ),
                 },
             }
-        } else self.callable_c_name_cache.get(symbol.def_id.id) or else self.compute_callable_c_name_uncached(symbol);
+        } else self.callable_c_name_cache.get(symbol.def_id.id) or else self.compute_callable_c_name_uncached(
+            symbol,
+        );
 
         let resolved_runes = resolved_name.to_runes();
         let is_generic_placeholder_name = resolved_runes.count() >= 3 and resolved_runes[
@@ -2194,9 +2244,7 @@ given CodeGen {
                 let mutable receiver_type = params[0].param_type;
                 Option[Type].Some(
                     when receiver_type in {
-                        .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-                        or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
-                        or .MutableWeakReferenceType(inner) then inner,
+                        .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
                         _ then receiver_type,
                     },
                 )
@@ -2208,9 +2256,7 @@ given CodeGen {
                 let mutable receiver_type = params[0].param_type;
                 Option[Type].Some(
                     when receiver_type in {
-                        .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-                        or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
-                        or .MutableWeakReferenceType(inner) then inner,
+                        .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
                         _ then receiver_type,
                     },
                 )
@@ -2277,9 +2323,7 @@ given CodeGen {
                     },
                 }
             },
-            .ReferenceType(_) or .MutableReferenceType(_) or .BorrowedReferenceType(_)
-            or .MutableBorrowedReferenceType(_) or .PointerType(_) or .MutablePointerType(_)
-            or .WeakReferenceType(_) or .MutableWeakReferenceType(_) then Option[String].Some(
+            .ReferenceType(_) or .MutableReferenceType(_) or .BorrowedReferenceType(_) or .MutableBorrowedReferenceType(_) or .PointerType(_) or .MutablePointerType(_) or .WeakReferenceType(_) or .MutableWeakReferenceType(_) then Option[String].Some(
                 self.concrete_layout_key_for_type(t),
             ),
             .IntType() then Option[String].Some("Int"),
@@ -2315,10 +2359,7 @@ given CodeGen {
         };
 
         return when t in {
-            .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref)
-            or .MutableBorrowedReferenceType(inner_ref) or .PointerType(inner_ref)
-            or .MutablePointerType(inner_ref) or .WeakReferenceType(inner_ref)
-            or .MutableWeakReferenceType(inner_ref) then self.receiver_type_lookup_name_fallback(
+            .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref) or .MutableBorrowedReferenceType(inner_ref) or .PointerType(inner_ref) or .MutablePointerType(inner_ref) or .WeakReferenceType(inner_ref) or .MutableWeakReferenceType(inner_ref) then self.receiver_type_lookup_name_fallback(
                 inner_ref,
             ),
             .StructureType(def_id) then {
@@ -2359,7 +2400,9 @@ given CodeGen {
                     .Some(mapped_type) then self.receiver_type_lookup_name_fallback(
                         mapped_type,
                     ),
-                    .None() then self.context.get_name(def_id) or else self.context.type_display_name(t),
+                    .None() then self.context.get_name(def_id) or else self.context.type_display_name(
+                        t,
+                    ),
                 }
             },
             _ then "Unknown",
@@ -2381,7 +2424,9 @@ given CodeGen {
             .None() then {},
         };
         let managed = when t in {
-            .StructureType(_) or .EnumType(_) or .GenericStruct(...) or .GenericEnum(...) then self.context.nominal_layout_kind_for_type(t) is .Managed(),
+            .StructureType(_) or .EnumType(_) or .GenericStruct(...) or .GenericEnum(...) then self.context.nominal_layout_kind_for_type(
+                t,
+            ) is .Managed(),
             _ then false,
         };
         self.managed_nominal_layout_cache.insert(t, managed);
@@ -2429,8 +2474,9 @@ given CodeGen {
 
     target_type_module_path(self, target_type: Type): List[String] = {
         return when target_type in {
-            .StructureType(def_id) or .EnumType(def_id) then self.context.get_module_path(def_id) or else List[String].new(
-            ),
+            .StructureType(def_id) or .EnumType(def_id) then self.context.get_module_path(
+                def_id,
+            ) or else List[String].new(),
             .OpaqueType(def_id) then when self.context.lookup_type(def_id) in {
                 .Some(mapped_type) then self.target_type_module_path(mapped_type),
                 .None() then List[String].new(),
@@ -2444,7 +2490,9 @@ given CodeGen {
     };
 
     concrete_layout_key_for_def_id(self, def_id: DefId): Option[String] = {
-        if self.context.is_generic_instantiation(def_id) or self.context.get_template_def_id(def_id).is_valid() then {
+        if self.context.is_generic_instantiation(def_id) or self.context.get_template_def_id(
+            def_id,
+        ).is_valid() then {
             return when self.canonical_generic_layout_name(def_id) in {
                 .Some(key) then Option[String].Some(key),
                 .None() then Option[String].Some(
@@ -2600,7 +2648,9 @@ given CodeGen {
     /// - 局部变量使用 `{name}_{defId}` 格式
     public qualified_name_value(self, symbol: Symbol): String = {
         if self.is_foreign_function_def_id(symbol.def_id) then {
-            return self.context.get_cname(symbol.def_id) or else self.context.symbol_name(symbol);
+            return self.context.get_cname(symbol.def_id) or else self.context.symbol_name(
+                symbol,
+            );
         };
 
         let is_global = when symbol.kind in {
@@ -2647,7 +2697,9 @@ given CodeGen {
     /// 获取 Symbol 的 C 标识符（用于声明）
     c_identifier_for_symbol_value_uncached(self, symbol: Symbol): String = {
         if self.is_foreign_function_def_id(symbol.def_id) then {
-            return self.context.get_cname(symbol.def_id) or else self.context.symbol_name(symbol);
+            return self.context.get_cname(symbol.def_id) or else self.context.symbol_name(
+                symbol,
+            );
         };
 
         if self.is_foreign_global_var_def_id(symbol.def_id) then {
@@ -2727,9 +2779,7 @@ given CodeGen {
     type_looks_traitlike_for_storage(self, t: Type): Bool = {
         return when t in {
             .TraitObject(...) then true,
-            .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref)
-            or .MutableBorrowedReferenceType(inner_ref) or .WeakReferenceType(inner_ref)
-            or .MutableWeakReferenceType(inner_ref) then self.type_looks_traitlike_for_storage(
+            .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref) or .MutableBorrowedReferenceType(inner_ref) or .WeakReferenceType(inner_ref) or .MutableWeakReferenceType(inner_ref) then self.type_looks_traitlike_for_storage(
                 inner_ref,
             ),
             .OpaqueType(def_id) then when self.context.lookup_type(def_id) in {
@@ -2764,8 +2814,7 @@ given CodeGen {
 
     public storage_c_type_name(self, t: Type): String = {
         let storage_c_type_opt = when t in {
-            .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref)
-            or .MutableBorrowedReferenceType(inner_ref) then self.storage_ref_wrapper_c_type_name(
+            .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref) or .MutableBorrowedReferenceType(inner_ref) then self.storage_ref_wrapper_c_type_name(
                 inner_ref,
                 false,
             ),
@@ -2792,7 +2841,9 @@ given CodeGen {
                         when mapped in {
                             .GenericStruct(_, _) or .GenericEnum(_, _) then {
                                 when self.generic_nominal_c_type_name(mapped) in {
-                                    .Some(c_type) then return Option[String].Some(c_type),
+                                    .Some(c_type) then return Option[String].Some(
+                                        c_type,
+                                    ),
                                     .None() then {},
                                 };
                             },
@@ -2818,8 +2869,7 @@ given CodeGen {
             .TraitObject(...) then {
                 Option[String].Some("struct __koral_TraitRef")
             },
-            .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref)
-            or .MutableBorrowedReferenceType(inner_ref) then {
+            .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref) or .MutableBorrowedReferenceType(inner_ref) then {
                 when inner_ref in {
                     .TraitObject(...) then Option[String].Some(
                         "struct __koral_TraitRef",
@@ -2918,8 +2968,7 @@ given CodeGen {
 
     reference_like_c_type_name(self, t: Type): Option[String] = {
         return when t in {
-            .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref)
-            or .MutableBorrowedReferenceType(inner_ref) then Option[String].Some(
+            .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref) or .MutableBorrowedReferenceType(inner_ref) then Option[String].Some(
                 self.ref_wrapper_c_type_name(inner_ref, false),
             ),
             .PointerType(inner) then Option[String].Some("\(self.c_type_name(inner))*"),
@@ -2980,9 +3029,9 @@ given CodeGen {
             return;
         };
         when t in {
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner)
-            or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner)
-            or .MutableWeakReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then self.cache_c_type_name(inner),
+            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) or .PointerType(inner) or .MutablePointerType(inner) then self.cache_c_type_name(
+                inner,
+            ),
             .FunctionType(params, return_type, _) then {
                 for entry in params then {
                     self.cache_c_type_name(entry.param_type);
@@ -3074,7 +3123,9 @@ given CodeGen {
 
     /// 将 Koral Type 映射到 C 类型名称字符串
     public c_type_name(self, t: Type): String = {
-        return self.c_type_name_cache.get(stable_type_key(t)) or else self.compute_c_type_name_uncached(t);
+        return self.c_type_name_cache.get(stable_type_key(t)) or else self.compute_c_type_name_uncached(
+            t,
+        );
     };
 
     nominal_type_from_c_type_name(self, c_type: String): Option[Type] = {

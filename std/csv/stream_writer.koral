@@ -5,11 +5,15 @@ using "std/io" { IoError, Writer };
 protected let csv_encode_field(field: String, dialect: CsvDialect): String = {
     let delimiter = dialect.delimiter.as_bytes()[0];
     let quote = dialect.quote.as_bytes()[0];
-    let bytes = unsafe { field.borrow_ptr() };
+    let bytes = unsafe {
+        field.borrow_ptr()
+    };
     let byte_count = field.count();
     let mutable needs_quote = false;
     for index in 0..<byte_count then {
-        let byte = unsafe { bytes[index] };
+        let byte = unsafe {
+            bytes[index]
+        };
         if byte == delimiter or byte == quote or byte == 10 or byte == 13 then {
             needs_quote = true;
             break;
@@ -21,7 +25,9 @@ protected let csv_encode_field(field: String, dialect: CsvDialect): String = {
     let out = StringBuilder.new();
     out.push_byte(quote);
     for index in 0..<byte_count then {
-        let byte = unsafe { bytes[index] };
+        let byte = unsafe {
+            bytes[index]
+        };
         if byte == quote then {
             out.push_byte(quote);
             out.push_byte(quote);
@@ -36,9 +42,7 @@ protected let csv_encode_field(field: String, dialect: CsvDialect): String = {
 /// Encode one complete record, including its configured line ending.
 protected let csv_encode_record(record: []String, dialect: CsvDialect): String = {
     let out = StringBuilder.new();
-    if record.count() == 0 or (
-        record.count() == 1 and record[0].count() == 0
-    ) then {
+    if record.count() == 0 or (record.count() == 1 and record[0].count() == 0) then {
         out.push_string(dialect.quote);
         out.push_string(dialect.quote);
     } else {
@@ -104,7 +108,14 @@ given[W: Writer] CsvWriter[W] {
     };
 
     protected syntax_failure(self, detail: String): Error =
-        self.remember_failure(CsvError(detail, self.output_position));
+        self.remember_failure(
+            CsvError(CsvErrorKind.Syntax(), detail, self.output_position),
+        );
+
+    protected limit_failure(self, detail: String): Error =
+        self.remember_failure(
+            CsvError(CsvErrorKind.Limit(), detail, self.output_position),
+        );
 
     protected ensure_writable(self): Result[Void] = {
         if self.failure.is_some() then {
@@ -112,7 +123,11 @@ given[W: Writer] CsvWriter[W] {
         };
         if self.finished then {
             return Result[Void].Error(
-                CsvError("CsvWriter: write after finish", self.output_position),
+                CsvError(
+                    CsvErrorKind.State(),
+                    "CsvWriter: write after finish",
+                    self.output_position,
+                ),
             );
         };
         return Result[Void].Ok({});
@@ -144,7 +159,7 @@ given[W: Writer] CsvWriter[W] {
         self.ensure_writable() or return;
         if record.count() > self.options.max_fields then {
             return Result[Void].Error(
-                self.syntax_failure(
+                self.limit_failure(
                     "CsvWriter: record exceeds \(self.options.max_fields) field limit",
                 ),
             );
@@ -152,7 +167,7 @@ given[W: Writer] CsvWriter[W] {
         for field in record then {
             if field.count() > self.options.max_field_bytes then {
                 return Result[Void].Error(
-                    self.syntax_failure(
+                    self.limit_failure(
                         "CsvWriter: field exceeds \(self.options.max_field_bytes) byte limit",
                     ),
                 );
@@ -160,7 +175,7 @@ given[W: Writer] CsvWriter[W] {
         };
         if self.records_written >= self.options.max_records then {
             return Result[Void].Error(
-                self.syntax_failure(
+                self.limit_failure(
                     "CsvWriter: stream exceeds \(self.options.max_records) record limit",
                 ),
             );
@@ -168,7 +183,7 @@ given[W: Writer] CsvWriter[W] {
         let encoded = csv_encode_record(record, self.options.dialect);
         if encoded.count() > self.options.max_record_bytes then {
             return Result[Void].Error(
-                self.syntax_failure(
+                self.limit_failure(
                     "CsvWriter: record exceeds \(self.options.max_record_bytes) byte limit",
                 ),
             );

@@ -394,7 +394,6 @@ given MultipartPart {
     public name(self): Option[String] = self._name;
     /// Return the form-data `filename` parameter, if present.
     public file_name(self): Option[String] = self._file_name;
-
 };
 
 /// Construct and advance a streaming multipart body reader.
@@ -403,7 +402,11 @@ given[R: Reader] MultipartReader[R] {
     public new(from: R, boundary: String): Result[MultipartReader[R]] = {
         if not valid_boundary(boundary) then {
             return Result[MultipartReader[R]].Error(
-                multipart_syntax_error("invalid multipart boundary", 0),
+                mime_error_kind(
+                    MimeErrorKind.InvalidBoundary(),
+                    "invalid multipart boundary",
+                    0,
+                ),
             );
         };
         let state = MultipartReaderState[R](
@@ -457,7 +460,11 @@ given[R: Reader] MultipartReader[R] {
         let disposition = when headers.get("Content-Disposition") in {
             .Some(value) then ContentDisposition.parse(value),
             .None() then Result[ContentDisposition].Error(
-                mime_error("missing Content-Disposition", 0),
+                mime_error_kind(
+                    MimeErrorKind.MissingHeader(),
+                    "missing Content-Disposition",
+                    0,
+                ),
             ),
         };
         let mutable part_name = Option[String].None();

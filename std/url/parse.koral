@@ -2,7 +2,7 @@ using "std" { ... };
 using "std/ip" { IpAddr };
 using "std/text" { Parseable };
 protected let url_syntax_error(detail: String, position: Int): Result[Url] =
-    Result[Url].Error(UrlError(detail, position));
+    Result[Url].Error(UrlError(UrlErrorKind.InvalidSyntax(), detail, position));
 
 protected let is_ascii_alpha(b: UInt8): Bool =
     (b >= 65 and b <= 90) or (b >= 97 and b <= 122);
@@ -20,12 +20,20 @@ protected let is_scheme_tail(b: UInt8): Bool =
 
 protected let validate_scheme(s: String, offset: Int): Result[Void] = {
     if s.is_empty() or not is_ascii_alpha(s[0]) then {
-        return Result[Void].Error(UrlError("URL parse: invalid scheme", offset));
+        return Result[Void].Error(
+            UrlError(UrlErrorKind.InvalidScheme(), "URL parse: invalid scheme", offset),
+        );
     };
     let mutable i = 1;
     while i < s.count() then {
         if not is_scheme_tail(s[i]) then {
-            return Result[Void].Error(UrlError("URL parse: invalid scheme", offset + i));
+            return Result[Void].Error(
+                UrlError(
+                    UrlErrorKind.InvalidScheme(),
+                    "URL parse: invalid scheme",
+                    offset + i,
+                ),
+            );
         };
         i += 1;
     };
@@ -44,6 +52,7 @@ protected let validate_url_component(text: String, kind: Int, offset: Int): Resu
             ) is .None() then {
                 return Result[Void].Error(
                     UrlError(
+                        UrlErrorKind.InvalidEscape(),
                         "URL parse: invalid percent escape at offset \(offset + i)",
                         offset + i,
                     ),
@@ -63,6 +72,7 @@ protected let validate_url_component(text: String, kind: Int, offset: Int): Resu
         if not valid then {
             return Result[Void].Error(
                 UrlError(
+                    UrlErrorKind.InvalidSyntax(),
                     "URL parse: invalid character in component at offset \(offset + i)",
                     offset + i,
                 ),
@@ -75,19 +85,23 @@ protected let validate_url_component(text: String, kind: Int, offset: Int): Resu
 
 protected let parse_url_port(text: String, offset: Int): Result[Option[UInt16]] = {
     if text.is_empty() then {
-        return Result[Option[UInt16]].Error(UrlError("URL parse: empty port", offset));
+        return Result[Option[UInt16]].Error(
+            UrlError(UrlErrorKind.InvalidPort(), "URL parse: empty port", offset),
+        );
     };
     return when UInt16.parse(text) in {
         .Ok(port) then Result[Option[UInt16]].Ok(Option[UInt16].Some(port)),
         .Error(_) then Result[Option[UInt16]].Error(
-            UrlError("URL parse: invalid port", offset),
+            UrlError(UrlErrorKind.InvalidPort(), "URL parse: invalid port", offset),
         ),
     };
 };
 
 protected let parse_url_host(host_text: String, offset: Int): Result[UrlHost] = {
     if host_text.is_empty() then {
-        return Result[UrlHost].Error(UrlError("URL parse: empty host", offset));
+        return Result[UrlHost].Error(
+            UrlError(UrlErrorKind.InvalidHost(), "URL parse: empty host", offset),
+        );
     };
 
     when IpAddr.parse(host_text) in {
@@ -95,7 +109,11 @@ protected let parse_url_host(host_text: String, offset: Int): Result[UrlHost] = 
             return when address in {
                 .V4(_) then Result[UrlHost].Ok(UrlHost.ip(address)),
                 .V6(_) then Result[UrlHost].Error(
-                    UrlError("URL parse: IPv6 host must be bracketed", offset),
+                    UrlError(
+                        UrlErrorKind.InvalidIpv6(),
+                        "URL parse: IPv6 host must be bracketed",
+                        offset,
+                    ),
                 ),
             };
         },
@@ -132,6 +150,7 @@ protected let parse_url_authority(
         let at = host_port.find("@").unwrap();
         return Result[ParsedUrlAuthority].Error(
             UrlError(
+                UrlErrorKind.InvalidAuthority(),
                 "URL parse: invalid '@' in host",
                 offset + authority.count() - host_port.count() + at,
             ),
@@ -143,26 +162,42 @@ protected let parse_url_authority(
         let close = host_port.find("]") or else -1;
         if close < 0 then {
             return Result[ParsedUrlAuthority].Error(
-                UrlError("URL parse: unterminated IPv6 host", host_port_offset),
+                UrlError(
+                    UrlErrorKind.InvalidIpv6(),
+                    "URL parse: unterminated IPv6 host",
+                    host_port_offset,
+                ),
             );
         };
         let encoded_address = host_port.substring(1..<close);
         let decoded_address = decode_percent(encoded_address) or else {
             return Result[ParsedUrlAuthority].Error(
-                UrlError("URL parse: invalid IPv6 zone", host_port_offset + 1),
+                UrlError(
+                    UrlErrorKind.InvalidIpv6(),
+                    "URL parse: invalid IPv6 zone",
+                    host_port_offset + 1,
+                ),
             );
         };
         let address = when IpAddr.parse(decoded_address) in {
             .Ok(value) then value,
             .Error(_) then {
                 return Result[ParsedUrlAuthority].Error(
-                    UrlError("URL parse: invalid IPv6 host", host_port_offset + 1),
+                    UrlError(
+                        UrlErrorKind.InvalidIpv6(),
+                        "URL parse: invalid IPv6 host",
+                        host_port_offset + 1,
+                    ),
                 );
             },
         };
         if not address.is_ipv6() then {
             return Result[ParsedUrlAuthority].Error(
-                UrlError("URL parse: bracketed host is not IPv6", host_port_offset + 1),
+                UrlError(
+                    UrlErrorKind.InvalidIpv6(),
+                    "URL parse: bracketed host is not IPv6",
+                    host_port_offset + 1,
+                ),
             );
         };
 
@@ -180,6 +215,7 @@ protected let parse_url_authority(
         } else {
             return Result[ParsedUrlAuthority].Error(
                 UrlError(
+                    UrlErrorKind.InvalidAuthority(),
                     "URL parse: invalid authority suffix",
                     host_port_offset + close + 1,
                 ),
@@ -192,7 +228,11 @@ protected let parse_url_authority(
 
     if host_port.contains("[") or host_port.contains("]") then {
         return Result[ParsedUrlAuthority].Error(
-            UrlError("URL parse: invalid bracket in host", host_port_offset),
+            UrlError(
+                UrlErrorKind.InvalidHost(),
+                "URL parse: invalid bracket in host",
+                host_port_offset,
+            ),
         );
     };
 
@@ -203,7 +243,11 @@ protected let parse_url_authority(
             host_text = parts.first;
             if host_text.contains(":") then {
                 return Result[ParsedUrlAuthority].Error(
-                    UrlError("URL parse: IPv6 host must be bracketed", host_port_offset),
+                    UrlError(
+                        UrlErrorKind.InvalidIpv6(),
+                        "URL parse: IPv6 host must be bracketed",
+                        host_port_offset,
+                    ),
                 );
             };
             port = parse_url_port(parts.second, host_port_offset + host_text.count() + 1) or let error in {
@@ -242,7 +286,9 @@ protected let url_path_without_authority_is_valid(path: String): Bool = {
 protected let validate_url_host(host: UrlHost): Result[Void] = when host.value in {
     .Name(name) then {
         if name.is_empty() then {
-            return Result[Void].Error(UrlError("URL build: empty host", 0));
+            return Result[Void].Error(
+                UrlError(UrlErrorKind.InvalidHost(), "URL build: empty host", 0),
+            );
         };
         validate_url_component(name, 1, 0)
     },
@@ -259,10 +305,20 @@ protected let decode_userinfo_component(
         .Error(error) then {
             if error is concrete: UrlError then {
                 Result[String].Error(
-                    UrlError("URL parse: invalid \(who)", offset + concrete.position()),
+                    UrlError(
+                        UrlErrorKind.InvalidSyntax(),
+                        "URL parse: invalid \(who)",
+                        offset + concrete.position(),
+                    ),
                 )
             } else {
-                Result[String].Error(UrlError("URL parse: invalid \(who)", offset))
+                Result[String].Error(
+                    UrlError(
+                        UrlErrorKind.InvalidSyntax(),
+                        "URL parse: invalid \(who)",
+                        offset,
+                    ),
+                )
             }
         },
     };
@@ -380,7 +436,9 @@ given UrlHost {
     /// Construct a validated registered-name host.
     public name(name: String): Result[UrlHost] = {
         if name.is_empty() then {
-            return Result[UrlHost].Error(UrlError("URL build: empty host", 0));
+            return Result[UrlHost].Error(
+                UrlError(UrlErrorKind.InvalidHost(), "URL build: empty host", 0),
+            );
         };
         validate_url_component(name, 1, 0) or let error in {
             return Result[UrlHost].Error(error);

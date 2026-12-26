@@ -334,7 +334,6 @@ public class TypeChecker {
   enum DeclConflict {
     case duplicate
     case ambiguous
-    case toolDefers
   }
   /// The name-bearing shape of a default literal (批 C item 9): the identity a
   /// fill verifies before reusing the declaration-time-checked typed form.

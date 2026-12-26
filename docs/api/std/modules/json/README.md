@@ -8,11 +8,70 @@
 <a id="types"></a>
 ## Types
 
+<a id="type-jsonerrorkind"></a>
+### `JsonErrorKind`
+
+Stable categories for JSON parsing and JSON stream diagnostics.
+
+```koral
+type sendable JsonErrorKind { … }
+```
+
+#### Variants
+
+##### `Syntax`
+
+```koral
+Syntax()
+```
+
+##### `InvalidUnicodeEscape`
+
+```koral
+InvalidUnicodeEscape()
+```
+
+##### `InvalidUtf8`
+
+```koral
+InvalidUtf8()
+```
+
+##### `TrailingCharacters`
+
+```koral
+TrailingCharacters()
+```
+
+##### `UnexpectedEnd`
+
+```koral
+UnexpectedEnd()
+```
+
+##### `State`
+
+```koral
+State()
+```
+
+##### `Limit`
+
+```koral
+Limit()
+```
+
+##### `Other`
+
+```koral
+Other()
+```
+
 <a id="type-jsonerror"></a>
 ### `JsonError`
 
-JSON parse failure with the failure `detail` text and the `position` in
-the input where parsing stopped.
+JSON parse failure with a stable `kind`, diagnostic `detail`, and input
+byte or output offset `position`.
 
 ```koral
 type sendable JsonError
@@ -230,9 +289,19 @@ type sendable JsonDecodeOptions
 
 Inspect JSON parsing diagnostics.
 
-**Related types:** [`JsonError`](../../modules/json/README.md#type-jsonerror), [`String`](../../modules/std/README.md#type-string), [`Int`](../../modules/std/README.md#type-int)
+**Related types:** [`JsonError`](../../modules/json/README.md#type-jsonerror), [`JsonErrorKind`](../../modules/json/README.md#type-jsonerrorkind), [`String`](../../modules/std/README.md#type-string), [`Int`](../../modules/std/README.md#type-int)
 
 #### Methods
+
+##### `kind`
+
+Return the stable JSON failure category.
+
+```koral
+kind(self): JsonErrorKind
+```
+
+**Related types:** [`JsonErrorKind`](../../modules/json/README.md#type-jsonerrorkind)
 
 ##### `detail`
 
@@ -744,7 +813,7 @@ to_string(self): String
 
 Creates and operates streaming JSON decoders.
 
-**Related types:** [`Reader`](../../modules/io/README.md#trait-reader), [`JsonDecoder`](../../modules/json/README.md#type-jsondecoder), `R`, [`JsonDecodeOptions`](../../modules/json/README.md#type-jsondecodeoptions), [`Int`](../../modules/std/README.md#type-int), [`Result`](../../modules/std/README.md#type-result), [`Pair`](../../modules/std/README.md#type-pair), [`UInt8`](../../modules/std/README.md#type-uint8), [`Error`](../../modules/std/README.md#trait-error), [`String`](../../modules/std/README.md#type-string), [`Bool`](../../modules/std/README.md#type-bool), `Void`, [`Option`](../../modules/std/README.md#type-option), [`List`](../../modules/std/README.md#type-list), [`UInt`](../../modules/std/README.md#type-uint), [`JsonNumber`](../../modules/json/README.md#type-jsonnumber), [`JsonToken`](../../modules/json/README.md#type-jsontoken), [`JsonValue`](../../modules/json/README.md#type-jsonvalue)
+**Related types:** [`Reader`](../../modules/io/README.md#trait-reader), [`JsonDecoder`](../../modules/json/README.md#type-jsondecoder), `R`, [`JsonDecodeOptions`](../../modules/json/README.md#type-jsondecodeoptions), [`Int`](../../modules/std/README.md#type-int), [`Result`](../../modules/std/README.md#type-result), [`Pair`](../../modules/std/README.md#type-pair), [`UInt8`](../../modules/std/README.md#type-uint8), [`Error`](../../modules/std/README.md#trait-error), [`String`](../../modules/std/README.md#type-string), [`JsonErrorKind`](../../modules/json/README.md#type-jsonerrorkind), [`Bool`](../../modules/std/README.md#type-bool), `Void`, [`Option`](../../modules/std/README.md#type-option), [`List`](../../modules/std/README.md#type-list), [`UInt`](../../modules/std/README.md#type-uint), [`JsonNumber`](../../modules/json/README.md#type-jsonnumber), [`JsonToken`](../../modules/json/README.md#type-jsontoken), [`JsonValue`](../../modules/json/README.md#type-jsonvalue)
 
 #### Methods
 

@@ -8,6 +8,53 @@
 <a id="types"></a>
 ## Types
 
+<a id="type-csverrorkind"></a>
+### `CsvErrorKind`
+
+Stable categories for CSV parsing and CSV stream diagnostics.
+
+```koral
+type sendable CsvErrorKind { … }
+```
+
+#### Variants
+
+##### `Syntax`
+
+```koral
+Syntax()
+```
+
+##### `InvalidUtf8`
+
+```koral
+InvalidUtf8()
+```
+
+##### `Limit`
+
+```koral
+Limit()
+```
+
+##### `State`
+
+```koral
+State()
+```
+
+##### `BufferedInput`
+
+```koral
+BufferedInput()
+```
+
+##### `Other`
+
+```koral
+Other()
+```
+
 <a id="type-csverror"></a>
 ### `CsvError`
 
@@ -130,9 +177,19 @@ let to_csv_with_options(rows: []List[String], options: CsvWriteOptions): Result[
 
 Inspect CSV decoding diagnostics.
 
-**Related types:** [`CsvError`](../../modules/csv/README.md#type-csverror), [`String`](../../modules/std/README.md#type-string), [`Int`](../../modules/std/README.md#type-int)
+**Related types:** [`CsvError`](../../modules/csv/README.md#type-csverror), [`CsvErrorKind`](../../modules/csv/README.md#type-csverrorkind), [`String`](../../modules/std/README.md#type-string), [`Int`](../../modules/std/README.md#type-int)
 
 #### Methods
+
+##### `kind`
+
+Return the stable CSV failure category.
+
+```koral
+kind(self): CsvErrorKind
+```
+
+**Related types:** [`CsvErrorKind`](../../modules/csv/README.md#type-csverrorkind)
 
 ##### `detail`
 

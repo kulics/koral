@@ -55,10 +55,10 @@ given[R: Reader] HexDecoder[R] {
         if self.failure is .Some(failure) then {
             return Result[R].Error(failure.error);
         };
-        if self.pending is .Some(_)
-            or self.input_at < self.input_end then {
+        if self.pending is .Some(_) or self.input_at < self.input_end then {
             return Result[R].Error(
                 HexError(
+                    HexErrorKind.BufferedInput(),
                     "HexDecoder: buffered data remains",
                     self.source_position,
                 ),
@@ -109,7 +109,11 @@ given[R: Reader] HexDecoder[R] {
         return when char_to_nibble(b) in {
             .Some(v) then Result[UInt].Ok(v),
             .None() then {
-                let error = HexError("decode_hex: invalid hex digit at offset \(at)", at);
+                let error = HexError(
+                    HexErrorKind.InvalidDigit(),
+                    "decode_hex: invalid hex digit at offset \(at)",
+                    at,
+                );
                 Result[UInt].Error(self.remember_failure(error))
             },
         };
@@ -153,6 +157,7 @@ given[R: Reader] HexDecoder[R]: Reader {
                     self.eof = true;
                     if self.pending is .Some(_) then {
                         let error = HexError(
+                            HexErrorKind.OddLength(),
                             "decode_hex: odd-length input of \(self.source_position) characters at offset \(self.source_position)",
                             self.source_position,
                         );
