@@ -996,14 +996,13 @@ y <<= 1;     // y = y << 1
 y >>= 2;     // y = y >> 2
 ```
 
-Each `op=` **is** its spelled desugaring — two steps, not one atomic step. The
-target is evaluated first (left path and subscripts), then the current value is
-read, then the operator runs — built-in arithmetic or trait overloading, so a
-generic `T` with an `Add` implementation behaves exactly like the built-ins —
-and the result is written back. On a `type sendable mutable` field each step
-takes its own short lock or atomic access (see [Object Locks](#object-locks)),
-so `x.f += 1` is **not** atomic across threads; a concurrent increment belongs
-to `AtomicCell.update_and_get` or a `Mutex`.
+Each `op=` is the same desugared read-modify-write operation. In an explicit
+`locked c as name in { ... }` body, the lock encloses target evaluation, the
+read, the operator call, and the write, so `name.f += e` is atomic for that
+object relative to other threads. Outside an explicit lock, mutable fields of
+safe `sendable mutable` objects cannot be accessed directly. Use
+`AtomicCell.update_and_get` or `Mutex` for atomicity across multiple objects or
+multiple separate operations.
 
 #### Operator Precedence
 
@@ -1728,6 +1727,20 @@ let s = Shape.Circle(1.0);
 
 Enum declarations cannot be `mutable` — enums are shallowly immutable like `type`.
 
+An enum can be open/non-exhaustive by adding a trailing ellipsis:
+
+```koral
+type OpenColor {
+    Red(),
+    Blue(),
+    ...,
+};
+```
+
+The ellipsis must be the final item. A closed enum (`...` absent) requires
+`when`/pattern matching to cover every declared variant. An open enum is
+non-exhaustive: matching does not assume that all future variants are known.
+
 #### Using Enum Values
 
 Extract data from enum variants through pattern matching (see [Pattern Matching](#4-pattern-matching)):
@@ -2300,32 +2313,39 @@ let main(): Void = {
 
 #### Object Locks
 
-A safe `type sendable mutable` object carries built-in synchronization, applied **per access** by field kind. All of it is sequentially consistent:
-
-| Access | Field kind | Protocol |
-|---|---|---|
-| read | non-`mutable` field | plain read (immutable after construction) |
-| read | `mutable` scalar field (integers, floats, `Bool`, raw pointers, payload-free enums) | atomic load |
-| read | reference-typed or multi-word field | read under a short lock (the handle copy's `retain` stays inside) |
-| write | scalar field | atomic store |
-| write | reference-typed or multi-word field | write under a short lock; the old value is released **after** the unlock |
-
-- **Assignments evaluate left to right: the left path and subscripts first, then the right-hand side, then the write.** The right-hand side runs outside every lock; the lock (or atomic store) covers only the final write. This order is the same for ordinary `type mutable` values.
+Safe `type sendable mutable` objects use an explicit reentrant object lock:
 
 ```koral
-type sendable mutable Counter(mutable hits: Int);
-
-let main(): Void = {
-    let c = Counter(0);
-    c.hits = c.hits + 1;   // a read, then a write — NOT atomic across threads
+locked c as name in {
+    name.hits = name.hits + 1;
 };
 ```
 
-- **`op=` is two steps, not atomic.** `x.f += e` reads `x.f` (per the read protocol), applies `+` through the operator — built-in arithmetic or trait overloading, so generic code sees the same implementation — and writes back (per the write protocol). A concurrent increment belongs to `AtomicCell.update_and_get` or a `Mutex`, not to `+=`.
-- **The lock is not reentrant — it never needs to be.** At most one short lock is held at a time: intermediate path reads take and release their own locks, the right-hand side holds nothing, and the old value is released after the unlock, so a destructor calling back into the host object cannot deadlock.
-- **Locks are per object.** A nested path `a.b.c` locks each owner separately on the way down; a right-hand side that touches *another* object takes that object's lock as well — lock ordering across objects stays yours to design.
-- **Each `let mutable` global follows the field rules**: atomic load/store for a scalar slot, a short lock for a reference or multi-word slot, right-hand side outside, old value released after the unlock.
-- Taking the **address of a field** of a locked object is refused — a raw pointer would route around the protocol.
+The subject is the object expression before `as`; the exact binder name in the
+body is the only name authorized to read/write its mutable fields. Passing the
+binder to an alias does not transfer that authority:
+
+```koral
+locked c as name in {
+    let alias = name;
+    // name.hits = ... is allowed
+    // alias.hits = ... is rejected
+};
+```
+
+Mutable fields outside a matching lock body are rejected. Non-`mutable` fields
+remain ordinary immutable fields. Taking the address of a mutable field remains
+refused, as the pointer would escape the lock protocol.
+
+The lock is reentrant for the same object and the same thread: nested
+`locked name as inner in ...` blocks are allowed. The body does not provide
+condition variables; waiting/waking uses `MutexCondvar`, `Channel`, or another
+sync primitive. Return/break/continue paths release explicit locks before
+leaving the body scope.
+`op=` is compound assignment. Inside `locked c as name in { ... }`, the explicit
+lock encloses the read-modify-write pair for `name.f`, so that object operation
+is atomic relative to other threads. Across objects or across separate operations,
+use `AtomicCell.update_and_get` or `Mutex`.
 
 What object locks deliberately do **not** promise — the same boundary Rust, Go, and Swift draw:
 
@@ -2991,6 +3011,9 @@ The `when` expression checks that patterns are exhaustive:
 
 - For `Bool` types, both `true` and `false` must be covered (or a wildcard used).
 - For `enum` types, all cases must be covered (or a wildcard used).
+- For an open enum (`type T { A(), ..., }`), matching is non-exhaustive:
+  the ellipsis is the final declaration item and means the compiler cannot
+  assume the current case list is complete.
 - Integer comparison patterns use the subject's real minimum and maximum. For
   example, `Int32 <= 2147483647` and
   `UInt64 <= 18446744073709551615` cover their complete domains.
@@ -3472,7 +3495,9 @@ desugaring spelled out in [Compound Assignment](#compound-assignment): each
 (`Add`, `ShiftLeft`, …) — and writes back, so the right-hand side takes the
 operator's own operand type. A `ShiftLeft[Int]` implementation therefore makes
 `m <<= 2` take an `Int` count, and a generic `T` behaves exactly like the
-built-ins. The step is not atomic across threads.
+built-ins. Inside an explicit object-lock body the lock encloses the whole
+read-modify-write; across objects or separate operations use
+`AtomicCell.update_and_get` or `Mutex`.
 
 #### Builtin Subscript Rules
 

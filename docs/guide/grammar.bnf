@@ -252,7 +252,11 @@
           | <access-modifier>? "mutable"? <identifier> ":" <type-annotation> "="                                // named field (caller must pass label)
           | <access-modifier>? "mutable"? <identifier> ":" <type-annotation> "=" <default-value-literal>        // named field with default
 
-<variant-list> ::= <variant> ("," <variant>)* ","?
+<variant-list> ::= "..." ","?
+                 | <variant> ("," <variant>)* ("," "..." ","?)? ","?
+// Ellipsis (non-exhaustive enum marker) is a final item. It may have a
+// preceding/trailing comma only according to the forms above. Closed enums omit
+// ellipsis and remain exhaustive for `when`/pattern matching.
 <variant> ::= <type-identifier> "(" <variant-field-list>? ")"       // 括号必写：声明位也写 `Red()`，与构造位 `.Red()`、模式位 `.Red()` 一致
 <variant-field-list> ::= <variant-field> ("," <variant-field>)* ","?
 <variant-field> ::= <identifier> ":" <type-annotation>                                    // positional
@@ -883,6 +887,7 @@
                        | <collection-literal>
                        | <block-expression>
                        | <unsafe-expression>
+                       | <locked-expression>
                        | <test-expect-expression>
                        | <lambda-expression>
                        | "(" <expression> ")"
@@ -971,6 +976,11 @@
 <tail-expression> ::= <expression>
 
 <unsafe-expression> ::= "unsafe" <block-expression>
+<locked-expression> ::= "locked" <postfix-expression> "as" <identifier> "in" (<block-expression> | <expression>)
+// Locked expressions acquire a reentrant object lock for the body. The binder
+// name is the only spelling that may access mutable fields inside the body;
+// aliases do not inherit field-write authority. The subject must be a
+// `sendable mutable` object and no condition variable is provided.
 // unsafe 块表达式（docs/design/unsafe-design.md §A）：块的词法范围（含嵌套
 // 块、`when` 臂、lambda 体）是 unsafe 上下文，不安全操作在其中合法；函数
 // 边界切断——上下文不跨函数继承。形态只有块形，没有单表达式糖。
@@ -1297,7 +1307,7 @@
 // ============================================================================
 
 // Reserved keywords:
-//   let, mutable, unsafe, sendable, type, trait, given, intrinsic, foreign
+//   let, mutable, unsafe, sendable, locked, type, trait, given, intrinsic, foreign
 //   using, self, Self, as
 //   if, then, else, while, for, when, is, in, where
 //   and, or, not

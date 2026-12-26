@@ -139,10 +139,10 @@ std 落点因此干净：`Task.parallel(f)` 在公开构造器实参位检查
    （RHS 若令容器重分配，写入落新缓冲，绝不落陈旧缓冲）。
 4. **写入之后**：先解锁（若有），再释放槽位旧值——析构绝不进锁。
 
-`op= ` 一律解糖成**两步操作**（读 + 算 + 写，整体**不原子**）：lvalue 求值一次，
-读协议取旧值，RHS 求值，新值按**运算符重载解析**合成（内建算术或 trait 调用），
-再走写协议——泛型处与普通类型的运算符重载实现完全兼容。跨线程原子递增请用
-`AtomicCell.update_and_get` 或 `Mutex`，语言不再假装 `+=` 原子。
+`op=` 解糖成读改写三阶段：显式 `locked c as name in { ... }` body 内，锁覆盖
+lvalue 求值、旧值读取、运算符求值与写回，对该对象是原子的；锁外不得直接读写
+safe `sendable mutable` 的 mutable 字段。跨对象或跨多个独立访问需要原子性时，
+使用 `AtomicCell.update_and_get` 或 `Mutex`。
 
 ### 对象锁语义（safe `sendable mutable`）
 
