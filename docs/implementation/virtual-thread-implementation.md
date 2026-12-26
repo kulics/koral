@@ -9,7 +9,7 @@
 
 ### 保留（已落地机制直接沿用）
 
-- **足栈核心与三平台后端**：`__koral_VtCtx` / 切换 / 创建 / 销毁；Windows x64/ARM64 asm + 手工 TEB、x86_64 SysV、arm64 AAPCS64；溢出报告（trampoline SEH 帧 / altstack + 栈界登记）。
+- **足栈核心与三平台后端**：`__koral_VtCtx` / 切换 / 创建 / 销毁；Win64 asm + 手工 TEB、x86_64 SysV、arm64 AAPCS64；溢出报告（trampoline SEH 帧 / altstack + 栈界登记）。
 - **park 型等待层**：换出协议（park_state 三值 + 收尾器）与无隙等待（check-then-sleep 同锁）两条协议原样；Mutex hand-off、Condvar、SharedMutex、Timer/sleep、`Thread.wait/try_wait` 的 park 实现全部沿用——只有「unpark 后进哪个队列」变（见改造）。
 - **身份与句柄**：统一 `KoralThreadHandle`、id/名字随执行体、join/try_wait/detach、`ensure_bound` 惰性绑定 foreign 入口。
 - **组内 poller 与定时器线程**：fd/handle 注册表和延迟 close 篱笆保留；组线程在本组空队列时自行等待 epoll（Linux）/ kqueue（macOS、BSD）/ IOCP（Windows），定时器仍是最小堆线程并把唤醒投回目标组。pipe、eventfd、inotify、pidfd/进程句柄复用同一注册表。

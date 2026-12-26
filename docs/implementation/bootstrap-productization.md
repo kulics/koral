@@ -140,7 +140,7 @@ archive 内同根 `std/`；不要求也不应把 `KORAL_HOME` 指到源码 check
 解压位置、`clang` 前置和 smoke-test 命令，不承载可执行逻辑。`--std-config` 是唯一明确的
 alternate std 入口，而且语义 manifest 与 runtime 必须来自同一个 manifest parent。
 
-0.5.1 的最小完整 host 矩阵是 `macos-aarch64`、`linux-x86_64`、`linux-aarch64`、`windows-x86_64` 与 `windows-aarch64`。
+0.5.1 的最小完整 host 矩阵是 `macos-aarch64`、`linux-x86_64`、`linux-aarch64` 与 `windows-x86_64`。
 Apple Silicon 与 Intel 之间不做 universal binary；新增 Intel macOS 或 ARM Linux 后也分别发
 asset。archive 名、二进制以及 manifest 都写明确的 `os-arch`；`stage0.toml` 中每一项只指向
 可在该 build host 运行的 native artifact。
@@ -308,7 +308,7 @@ manifest 指向的 native archive 与源码 tarball 完成，不另发生成 C�
   的 `libidn2` runtime-only 链接与空域名校验，并同步样例能力/依赖文档；本机
   release gate、STD IDNA、Weak differential 与 generated docs gate 重新通过。
 - 仓库已提供 `.github/workflows/release.yml`：tag push 后，在
-  `macos-aarch64`、`linux-x86_64`、`linux-aarch64`、`windows-x86_64`、`windows-aarch64` matrix 上各自跑 clean stage0→stage1、
+  `macos-aarch64`、`linux-x86_64`、`linux-aarch64`、`windows-x86_64` matrix 上各自跑 clean stage0→stage1、
   1482 主门、stage2/3 固定点、dangling scan 与 RC `0/0`，再从 stage2 打 native package。
   macOS/Linux 使用 runner 自带 Swift seed 以避免复制整套 toolchain 占满 image；Windows
   使用 pin 过的 Swift 6.4.3 setup action。

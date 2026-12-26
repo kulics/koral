@@ -18,7 +18,6 @@ TARGETS = {
     "linux-x86_64": ("koralc", b"\x7fELF", 62),
     "linux-aarch64": ("koralc", b"\x7fELF", 183),
     "windows-x86_64": ("koralc.exe", b"MZ", 0x8664),
-    "windows-aarch64": ("koralc.exe", b"MZ", 0xAA64),
 }
 MAX_ARCHIVE_SIZE = 64 * 1024 * 1024
 MAX_MEMBER_SIZE = 32 * 1024 * 1024
