@@ -33,7 +33,7 @@ case "$(uname -s 2>/dev/null)" in
 esac
 
 case "$(uname -m)" in
-  arm64|aarch64) ARCH_NAME="aarch64" ;;
+  arm64|ARM64|aarch64) ARCH_NAME="aarch64" ;;
   x86_64|AMD64) ARCH_NAME="x86_64" ;;
   *)
     echo "error: unsupported release architecture: $(uname -m)" >&2

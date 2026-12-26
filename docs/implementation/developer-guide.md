@@ -130,7 +130,7 @@ committed to the stage0 pin. See the exact package layout and preflight gate in
 Run [`../../scripts/package-release.sh`](../../scripts/package-release.sh) against the self-hosted
 stage2 binary for the current host. The script refuses dirty or untagged input unless a dry-run flag
 is explicitly supplied and smoke-tests the archive after extraction. Supported release targets
-are `macos-aarch64`, `linux-x86_64`, and `windows-x86_64`; the requested target must match the host.
+are `macos-aarch64`, `linux-x86_64`, `linux-aarch64`, `windows-x86_64`, and `windows-aarch64`; the requested target must match the host.
 
 The tag-triggered [native release workflow](../../.github/workflows/release.yml) is the
 authoritative release entry. Branch pushes and `workflow_dispatch` cannot publish. Build jobs have

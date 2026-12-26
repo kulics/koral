@@ -16,7 +16,9 @@ from pathlib import Path, PurePosixPath
 TARGETS = {
     "macos-aarch64": ("koralc", b"\xcf\xfa\xed\xfe", 0x0100000C),
     "linux-x86_64": ("koralc", b"\x7fELF", 62),
+    "linux-aarch64": ("koralc", b"\x7fELF", 183),
     "windows-x86_64": ("koralc.exe", b"MZ", 0x8664),
+    "windows-aarch64": ("koralc.exe", b"MZ", 0xAA64),
 }
 MAX_ARCHIVE_SIZE = 64 * 1024 * 1024
 MAX_MEMBER_SIZE = 32 * 1024 * 1024
@@ -72,7 +74,7 @@ def validate_binary(data: bytes, target: str) -> None:
     _, magic, machine = TARGETS[target]
     if not data.startswith(magic):
         fail(f"{target} compiler has the wrong native format")
-    if target == "windows-x86_64":
+    if target.startswith("windows-"):
         if len(data) < 0x40:
             fail("Windows compiler is too small for a PE header")
         pe_offset = struct.unpack_from("<I", data, 0x3C)[0]
@@ -83,9 +85,10 @@ def validate_binary(data: bytes, target: str) -> None:
         actual_machine = struct.unpack_from("<H", data, pe_offset + 4)[0]
         if actual_machine != machine:
             fail(f"Windows compiler machine mismatch: 0x{actual_machine:x}")
-    elif target == "linux-x86_64":
+    elif target.startswith("linux-"):
         if len(data) < 20 or struct.unpack_from("<H", data, 18)[0] != machine:
-            fail("Linux compiler is not an x86-64 ELF executable")
+            label = "AArch64" if target == "linux-aarch64" else "x86-64"
+            fail(f"Linux compiler is not an {label} ELF executable")
     else:
         if len(data) < 8 or struct.unpack_from("<I", data, 4)[0] != machine:
             fail("macOS compiler is not an arm64 Mach-O executable")
