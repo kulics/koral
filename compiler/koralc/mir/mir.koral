@@ -11,6 +11,7 @@ using "./mir_receiver_lookup.koral";
 using "./mir_method_types.koral";
 using "./mir_lowering_values.koral";
 using "./mir_capture_helpers.koral";
+using "./mir_ownership_analysis.koral";
 using "./mir_lowerer.koral";
 using "./mir_verifier.koral";
 using "./mir_ownership_pass.koral";
@@ -44,6 +45,9 @@ public type mutable MIRProgram(
     protected mutable callables_by_name: Dict[String, List[Pair[DefId, ConcreteCallableInfo]]],
     protected mutable callables_by_name_count: Int,
     protected mutable function_ownership_plans: Dict[UInt, MIRFunctionOwnershipPlan],
+    protected borrowed_param_slots: Dict[String, Bool],
+    protected impure_function_ids: Dict[UInt, Bool],
+    protected observable_drop_defs: Dict[UInt, Bool],
 );
 
 /// The DefId index over `traits`. Built alongside the spelling table so the two
@@ -193,6 +197,7 @@ public type MIRFunctionOwnershipPlan(
     protected alias_locals: Dict[Int, Bool],
     protected move_designations: Dict[Int, MIRMoveBlockPos],
     protected slot_elision_locals: Dict[Int, Bool],
+    protected address_taken_local_ids: Set[Int],
 );
 
 public let empty_mir_local_lifetime_plan(): MIRLocalLifetimePlan = {
@@ -214,6 +219,7 @@ public let empty_mir_ownership_plan(): MIRFunctionOwnershipPlan = {
         Dict[Int, Bool].new(),
         Dict[Int, MIRMoveBlockPos].new(),
         Dict[Int, Bool].new(),
+        Set[Int].new(),
     );
 };
 
@@ -400,6 +406,7 @@ public type MIRCall(
     protected callee: MIROperand,
     protected arguments: List[MIRValue],
     protected argument_ownerships: List[MIROwnershipUse],
+    protected protected_borrow_slots: Set[Int],
     protected result_type: Type,
 );
 

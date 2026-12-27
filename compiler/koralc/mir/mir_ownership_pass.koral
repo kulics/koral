@@ -101,6 +101,543 @@ private let mir_place_root_local(place: MIRPlace): Option[MIRLocalID] = {
     };
 };
 
+private let mir_place_root_locals(place: MIRPlace, out: Dict[Int, Bool]): Void = {
+    when mir_place_root_local(place) in {
+        .Some(local_id) then out.insert(local_id.raw_value, true),
+        .None() then {},
+    };
+};
+
+private let mir_active_scope_contains(
+    active_scopes: List[MIRScopeID],
+    scope: MIRScopeID,
+): Bool = {
+    for active_scope in active_scopes then {
+        if active_scope.raw_value == scope.raw_value then {
+            return true;
+        };
+    };
+    return false;
+};
+
+private let mir_parent_scope(
+    parent_scope_by_scope: Dict[Int, MIRScopeID],
+    scope: MIRScopeID,
+): Option[MIRScopeID] = {
+    return when parent_scope_by_scope.get(scope.raw_value) in {
+        .Some(parent_scope) then Option[MIRScopeID].Some(parent_scope),
+        .None() then Option[MIRScopeID].None(),
+    };
+};
+
+private let mir_nearest_active_common_scope(
+    parent_scope_by_scope: Dict[Int, MIRScopeID],
+    existing_scope: MIRScopeID,
+    active_scopes: List[MIRScopeID],
+): Option[MIRScopeID] = {
+    let mutable scope_opt = Option[MIRScopeID].Some(existing_scope);
+    while scope_opt is .Some(_) then {
+        let scope = scope_opt or else MIRScopeID(0);
+        if mir_active_scope_contains(active_scopes, scope) then {
+            return Option[MIRScopeID].Some(scope);
+        };
+        scope_opt = mir_parent_scope(parent_scope_by_scope, scope);
+    };
+    return Option[MIRScopeID].None();
+};
+
+private let mir_record_local_use(
+    shared_use_scope_by_local: Dict[Int, MIRScopeID],
+    first_use_block_by_local: Dict[Int, Int],
+    multiple_use_blocks_by_local: Dict[Int, Bool],
+    tracked_drop_local_ids: Dict[Int, Bool],
+    parent_scope_by_scope: Dict[Int, MIRScopeID],
+    local: MIRLocalID,
+    block: MIRBlockID,
+    active_scopes: List[MIRScopeID],
+): Void = {
+    when tracked_drop_local_ids.get(local.raw_value) in {
+        .Some(_) then {
+            when shared_use_scope_by_local.get(local.raw_value) in {
+                .Some(shared_use_scope) then {
+                    when mir_nearest_active_common_scope(
+                        parent_scope_by_scope,
+                        shared_use_scope,
+                        active_scopes,
+                    ) in {
+                        .Some(common_scope) then shared_use_scope_by_local.insert(
+                            local.raw_value,
+                            common_scope,
+                        ),
+                        .None() then {
+                            let _ = shared_use_scope_by_local.remove(local.raw_value);
+                        },
+                    };
+                },
+                .None() then {
+                    if not active_scopes.is_empty() then {
+                        shared_use_scope_by_local.insert(
+                            local.raw_value,
+                            active_scopes[active_scopes.count() - 1],
+                        );
+                    };
+                },
+            };
+        },
+        .None() then {},
+    };
+
+    when first_use_block_by_local.get(local.raw_value) in {
+        .Some(first_use_block) then {
+            if first_use_block != block.raw_value then {
+                multiple_use_blocks_by_local.insert(local.raw_value, true);
+            };
+        },
+        .None() then {
+            first_use_block_by_local.insert(local.raw_value, block.raw_value);
+        },
+    };
+};
+
+private let mir_walk_operand_uses(
+    shared_use_scope_by_local: Dict[Int, MIRScopeID],
+    first_use_block_by_local: Dict[Int, Int],
+    multiple_use_blocks_by_local: Dict[Int, Bool],
+    tracked_drop_local_ids: Dict[Int, Bool],
+    parent_scope_by_scope: Dict[Int, MIRScopeID],
+    operand: MIROperand,
+    block: MIRBlockID,
+    active_scopes: List[MIRScopeID],
+): Void = {
+    when operand in {
+        .Local(local) then mir_record_local_use(
+            shared_use_scope_by_local,
+            first_use_block_by_local,
+            multiple_use_blocks_by_local,
+            tracked_drop_local_ids,
+            parent_scope_by_scope,
+            local,
+            block,
+            active_scopes,
+        ),
+        _ then {},
+    };
+};
+
+private let mir_walk_place_uses(
+    shared_use_scope_by_local: Dict[Int, MIRScopeID],
+    first_use_block_by_local: Dict[Int, Int],
+    multiple_use_blocks_by_local: Dict[Int, Bool],
+    tracked_drop_local_ids: Dict[Int, Bool],
+    parent_scope_by_scope: Dict[Int, MIRScopeID],
+    place: MIRPlace,
+    block: MIRBlockID,
+    active_scopes: List[MIRScopeID],
+): Void = {
+    when place in {
+        .Local(local) then mir_record_local_use(
+            shared_use_scope_by_local,
+            first_use_block_by_local,
+            multiple_use_blocks_by_local,
+            tracked_drop_local_ids,
+            parent_scope_by_scope,
+            local,
+            block,
+            active_scopes,
+        ),
+        .Global(_) then {},
+        .Field(base, _) or .EnumPayload(base, _, _, _, _) then mir_walk_place_uses(
+            shared_use_scope_by_local,
+            first_use_block_by_local,
+            multiple_use_blocks_by_local,
+            tracked_drop_local_ids,
+            parent_scope_by_scope,
+            base,
+            block,
+            active_scopes,
+        ),
+        .Deref(base, _) or .PointerElement(base, _) then mir_walk_value_uses(
+            shared_use_scope_by_local,
+            first_use_block_by_local,
+            multiple_use_blocks_by_local,
+            tracked_drop_local_ids,
+            parent_scope_by_scope,
+            base,
+            block,
+            active_scopes,
+        ),
+    };
+};
+
+private let mir_walk_intrinsic_uses(
+    shared_use_scope_by_local: Dict[Int, MIRScopeID],
+    first_use_block_by_local: Dict[Int, Int],
+    multiple_use_blocks_by_local: Dict[Int, Bool],
+    tracked_drop_local_ids: Dict[Int, Bool],
+    parent_scope_by_scope: Dict[Int, MIRScopeID],
+    intrinsic_node: MIRIntrinsic,
+    block: MIRBlockID,
+    active_scopes: List[MIRScopeID],
+): Void = {
+    when intrinsic_node in {
+        .AllocMemory(count, _) or .AllocString(count, _) or .AllocBlock(count, _, _) then mir_walk_value_uses(
+            shared_use_scope_by_local,
+            first_use_block_by_local,
+            multiple_use_blocks_by_local,
+            tracked_drop_local_ids,
+            parent_scope_by_scope,
+            count,
+            block,
+            active_scopes,
+        ),
+        .EmptyBlock(_) or .EmptyWeakRef(_) then {},
+        .DeallocMemory(pointer) or .DeinitMemory(pointer) or .TakeMemory(pointer, _) then mir_walk_value_uses(
+            shared_use_scope_by_local,
+            first_use_block_by_local,
+            multiple_use_blocks_by_local,
+            tracked_drop_local_ids,
+            parent_scope_by_scope,
+            pointer,
+            block,
+            active_scopes,
+        ),
+        .CopyMemory(dest, source, count) or .MoveMemory(dest, source, count) or .CompareMemory(dest, source, count) then {
+            mir_walk_value_uses(
+                shared_use_scope_by_local,
+                first_use_block_by_local,
+                multiple_use_blocks_by_local,
+                tracked_drop_local_ids,
+                parent_scope_by_scope,
+                dest,
+                block,
+                active_scopes,
+            );
+            mir_walk_value_uses(
+                shared_use_scope_by_local,
+                first_use_block_by_local,
+                multiple_use_blocks_by_local,
+                tracked_drop_local_ids,
+                parent_scope_by_scope,
+                source,
+                block,
+                active_scopes,
+            );
+            mir_walk_value_uses(
+                shared_use_scope_by_local,
+                first_use_block_by_local,
+                multiple_use_blocks_by_local,
+                tracked_drop_local_ids,
+                parent_scope_by_scope,
+                count,
+                block,
+                active_scopes,
+            );
+        },
+        .DowngradeRef(value, _) or .UpgradeRef(value, _) or .TraitObjectMatches(value, _, _, _, _) or .TraitObjectDowncast(value, _) then mir_walk_value_uses(
+            shared_use_scope_by_local,
+            first_use_block_by_local,
+            multiple_use_blocks_by_local,
+            tracked_drop_local_ids,
+            parent_scope_by_scope,
+            value,
+            block,
+            active_scopes,
+        ),
+        .InitMemory(pointer, value) then {
+            mir_walk_value_uses(
+                shared_use_scope_by_local,
+                first_use_block_by_local,
+                multiple_use_blocks_by_local,
+                tracked_drop_local_ids,
+                parent_scope_by_scope,
+                pointer,
+                block,
+                active_scopes,
+            );
+            mir_walk_value_uses(
+                shared_use_scope_by_local,
+                first_use_block_by_local,
+                multiple_use_blocks_by_local,
+                tracked_drop_local_ids,
+                parent_scope_by_scope,
+                value,
+                block,
+                active_scopes,
+            );
+        },
+        .NullPtr(_) then {},
+        .FixedArrayLiteral(_, elements) then {
+            for element in elements then {
+                mir_walk_value_uses(
+                    shared_use_scope_by_local,
+                    first_use_block_by_local,
+                    multiple_use_blocks_by_local,
+                    tracked_drop_local_ids,
+                    parent_scope_by_scope,
+                    element,
+                    block,
+                    active_scopes,
+                );
+            };
+        },
+        .SpawnParallel(out_handle, out_tid, closure, stack_size) or .SpawnConcurrent(out_handle, out_tid, closure, stack_size) then {
+            mir_walk_value_uses(
+                shared_use_scope_by_local,
+                first_use_block_by_local,
+                multiple_use_blocks_by_local,
+                tracked_drop_local_ids,
+                parent_scope_by_scope,
+                out_handle,
+                block,
+                active_scopes,
+            );
+            mir_walk_value_uses(
+                shared_use_scope_by_local,
+                first_use_block_by_local,
+                multiple_use_blocks_by_local,
+                tracked_drop_local_ids,
+                parent_scope_by_scope,
+                out_tid,
+                block,
+                active_scopes,
+            );
+            mir_walk_value_uses(
+                shared_use_scope_by_local,
+                first_use_block_by_local,
+                multiple_use_blocks_by_local,
+                tracked_drop_local_ids,
+                parent_scope_by_scope,
+                closure,
+                block,
+                active_scopes,
+            );
+            mir_walk_value_uses(
+                shared_use_scope_by_local,
+                first_use_block_by_local,
+                multiple_use_blocks_by_local,
+                tracked_drop_local_ids,
+                parent_scope_by_scope,
+                stack_size,
+                block,
+                active_scopes,
+            );
+        },
+    };
+};
+
+private let mir_walk_value_uses(
+    shared_use_scope_by_local: Dict[Int, MIRScopeID],
+    first_use_block_by_local: Dict[Int, Int],
+    multiple_use_blocks_by_local: Dict[Int, Bool],
+    tracked_drop_local_ids: Dict[Int, Bool],
+    parent_scope_by_scope: Dict[Int, MIRScopeID],
+    value: MIRValue,
+    block: MIRBlockID,
+    active_scopes: List[MIRScopeID],
+): Void = {
+    when value in {
+        .Operand(operand) then mir_walk_operand_uses(
+            shared_use_scope_by_local,
+            first_use_block_by_local,
+            multiple_use_blocks_by_local,
+            tracked_drop_local_ids,
+            parent_scope_by_scope,
+            operand,
+            block,
+            active_scopes,
+        ),
+        .PlaceRead(place, _) then mir_walk_place_uses(
+            shared_use_scope_by_local,
+            first_use_block_by_local,
+            multiple_use_blocks_by_local,
+            tracked_drop_local_ids,
+            parent_scope_by_scope,
+            place,
+            block,
+            active_scopes,
+        ),
+        .Binary(operation) then {
+            mir_walk_operand_uses(
+                shared_use_scope_by_local,
+                first_use_block_by_local,
+                multiple_use_blocks_by_local,
+                tracked_drop_local_ids,
+                parent_scope_by_scope,
+                operation.left,
+                block,
+                active_scopes,
+            );
+            mir_walk_operand_uses(
+                shared_use_scope_by_local,
+                first_use_block_by_local,
+                multiple_use_blocks_by_local,
+                tracked_drop_local_ids,
+                parent_scope_by_scope,
+                operation.right,
+                block,
+                active_scopes,
+            );
+        },
+        .Unary(operation) then mir_walk_operand_uses(
+            shared_use_scope_by_local,
+            first_use_block_by_local,
+            multiple_use_blocks_by_local,
+            tracked_drop_local_ids,
+            parent_scope_by_scope,
+            operation.operand,
+            block,
+            active_scopes,
+        ),
+        .Call(call) then {
+            mir_walk_operand_uses(
+                shared_use_scope_by_local,
+                first_use_block_by_local,
+                multiple_use_blocks_by_local,
+                tracked_drop_local_ids,
+                parent_scope_by_scope,
+                call.callee,
+                block,
+                active_scopes,
+            );
+            for argument in call.arguments then {
+                mir_walk_value_uses(
+                    shared_use_scope_by_local,
+                    first_use_block_by_local,
+                    multiple_use_blocks_by_local,
+                    tracked_drop_local_ids,
+                    parent_scope_by_scope,
+                    argument,
+                    block,
+                    active_scopes,
+                );
+            };
+        },
+        .Aggregate(aggregate) then {
+            for field in aggregate.fields then {
+                mir_walk_value_uses(
+                    shared_use_scope_by_local,
+                    first_use_block_by_local,
+                    multiple_use_blocks_by_local,
+                    tracked_drop_local_ids,
+                    parent_scope_by_scope,
+                    field,
+                    block,
+                    active_scopes,
+                );
+            };
+        },
+        .EnumCase(construction) then {
+            for argument in construction.arguments then {
+                mir_walk_value_uses(
+                    shared_use_scope_by_local,
+                    first_use_block_by_local,
+                    multiple_use_blocks_by_local,
+                    tracked_drop_local_ids,
+                    parent_scope_by_scope,
+                    argument,
+                    block,
+                    active_scopes,
+                );
+            };
+        },
+        .EnumTag(tag) then mir_walk_value_uses(
+            shared_use_scope_by_local,
+            first_use_block_by_local,
+            multiple_use_blocks_by_local,
+            tracked_drop_local_ids,
+            parent_scope_by_scope,
+            tag.subject,
+            block,
+            active_scopes,
+        ),
+        .TraitObjectConversion(conversion) then mir_walk_value_uses(
+            shared_use_scope_by_local,
+            first_use_block_by_local,
+            multiple_use_blocks_by_local,
+            tracked_drop_local_ids,
+            parent_scope_by_scope,
+            conversion.inner,
+            block,
+            active_scopes,
+        ),
+        .TraitMethodCall(call) then {
+            mir_walk_value_uses(
+                shared_use_scope_by_local,
+                first_use_block_by_local,
+                multiple_use_blocks_by_local,
+                tracked_drop_local_ids,
+                parent_scope_by_scope,
+                call.receiver,
+                block,
+                active_scopes,
+            );
+            for argument in call.arguments then {
+                mir_walk_value_uses(
+                    shared_use_scope_by_local,
+                    first_use_block_by_local,
+                    multiple_use_blocks_by_local,
+                    tracked_drop_local_ids,
+                    parent_scope_by_scope,
+                    argument,
+                    block,
+                    active_scopes,
+                );
+            };
+        },
+        .Ref(place, _, _) or .Pointer(place) then mir_walk_place_uses(
+            shared_use_scope_by_local,
+            first_use_block_by_local,
+            multiple_use_blocks_by_local,
+            tracked_drop_local_ids,
+            parent_scope_by_scope,
+            place,
+            block,
+            active_scopes,
+        ),
+        .Cast(operand, _, _) then mir_walk_operand_uses(
+            shared_use_scope_by_local,
+            first_use_block_by_local,
+            multiple_use_blocks_by_local,
+            tracked_drop_local_ids,
+            parent_scope_by_scope,
+            operand,
+            block,
+            active_scopes,
+        ),
+        .Intrinsic(node) then mir_walk_intrinsic_uses(
+            shared_use_scope_by_local,
+            first_use_block_by_local,
+            multiple_use_blocks_by_local,
+            tracked_drop_local_ids,
+            parent_scope_by_scope,
+            node,
+            block,
+            active_scopes,
+        ),
+        .Lambda(lambda) then {
+            for source in lambda.capture_sources then {
+                mir_walk_place_uses(
+                    shared_use_scope_by_local,
+                    first_use_block_by_local,
+                    multiple_use_blocks_by_local,
+                    tracked_drop_local_ids,
+                    parent_scope_by_scope,
+                    source,
+                    block,
+                    active_scopes,
+                );
+            };
+        },
+    };
+};
+
+private let mir_operand_root_locals(operand: MIROperand, out: Dict[Int, Bool]): Void = {
+    when operand in {
+        .Local(local_id) then out.insert(local_id.raw_value, true),
+        .Constant(_) or .Function(_) then {},
+    };
+};
+
 private let mir_value_root_locals(value: MIRValue, out: Dict[Int, Bool]): Void = {
     when value in {
         .PlaceRead(place, _) then {
@@ -279,15 +816,712 @@ private let mir_collect_call_borrowed_slots(
     };
 };
 
+private let build_mir_lifetime_plan(
+    function: MIRFunction,
+    tracked_init_locals: Dict[Int, Bool],
+): MIRLocalLifetimePlan = {
+    let mutable tracked_drop_local_ids = Dict[Int, Bool].new();
+    let mutable has_tracked_drop_locals = false;
+    for local in function.locals then {
+        let has_init_flag = tracked_init_locals.get(local.id.raw_value) or else false;
+        if has_init_flag then {
+            tracked_drop_local_ids.insert(local.id.raw_value, true);
+            has_tracked_drop_locals = true;
+        };
+    };
+
+    // If no local needs init/drop tracking, the full scope/use analysis would
+    // only allocate transient containers. Hoist declarations in that case.
+    if not has_tracked_drop_locals then {
+        let mutable hoisted_declaration_locals = List[MIRLocalID].new();
+        for local in function.locals then {
+            if local.storage is not .Parameter() and is not .Capture() and not mir_void_or_never(
+                local.local_type,
+            ) then {
+                hoisted_declaration_locals.push(local.id);
+            };
+        };
+        return MIRLocalLifetimePlan(
+            List[MIRLocalID].new(),
+            Dict[Int, List[MIRLocalID]].new(),
+            hoisted_declaration_locals,
+            Dict[Int, List[MIRLocalID]].new(),
+            Dict[Int, Bool].new(),
+        );
+    };
+
+    let mutable root_locals = List[MIRLocalID].new();
+    let mutable locals_by_scope = Dict[Int, List[MIRLocalID]].new();
+    let mutable hoisted_declaration_locals = List[MIRLocalID].new();
+    let mutable block_local_declarations_by_block = Dict[Int, List[MIRLocalID]].new();
+    let mutable block_local_declaration_locals = Dict[Int, Bool].new();
+    let mutable parent_scope_by_scope = Dict[Int, MIRScopeID].new();
+    let mutable declared_scope_by_local = Dict[Int, MIRScopeID].new();
+    let mutable active_scopes = List[MIRScopeID].new();
+    let mutable declared_block_by_local = Dict[Int, MIRBlockID].new();
+    let mutable shared_use_scope_by_local = Dict[Int, MIRScopeID].new();
+    let mutable first_use_block_by_local = Dict[Int, Int].new();
+    let mutable multiple_use_blocks_by_local = Dict[Int, Bool].new();
+    for block in function.blocks then {
+        for statement in block.statements then {
+            when statement in {
+                .ScopeEnter(scope) then {
+                    if not active_scopes.is_empty() then {
+                        parent_scope_by_scope.insert(
+                            scope.raw_value,
+                            active_scopes[active_scopes.count() - 1],
+                        );
+                    };
+                    active_scopes.push(scope);
+                },
+                .ScopeExit(scope) then {
+                    let mutable idx = active_scopes.count();
+                    while idx > 0 then {
+                        idx -= 1;
+                        if active_scopes[idx].raw_value == scope.raw_value then {
+                            active_scopes.remove_at(idx);
+                            break;
+                        };
+                    };
+                },
+                .Declare(local_id) then {
+                    if declared_block_by_local.get(local_id.raw_value) is .None() then {
+                        declared_block_by_local.insert(local_id.raw_value, block.id);
+                    };
+                    if not active_scopes.is_empty() then {
+                        declared_scope_by_local.insert(
+                            local_id.raw_value,
+                            active_scopes[active_scopes.count() - 1],
+                        );
+                    };
+                    mir_record_local_use(
+                        shared_use_scope_by_local,
+                        first_use_block_by_local,
+                        multiple_use_blocks_by_local,
+                        tracked_drop_local_ids,
+                        parent_scope_by_scope,
+                        local_id,
+                        block.id,
+                        active_scopes,
+                    );
+                },
+                .Assign(place, value) then {
+                    mir_walk_place_uses(
+                        shared_use_scope_by_local,
+                        first_use_block_by_local,
+                        multiple_use_blocks_by_local,
+                        tracked_drop_local_ids,
+                        parent_scope_by_scope,
+                        place,
+                        block.id,
+                        active_scopes,
+                    );
+                    mir_walk_value_uses(
+                        shared_use_scope_by_local,
+                        first_use_block_by_local,
+                        multiple_use_blocks_by_local,
+                        tracked_drop_local_ids,
+                        parent_scope_by_scope,
+                        value,
+                        block.id,
+                        active_scopes,
+                    );
+                },
+                .AtomicLoad(target, place) then {
+                    mir_record_local_use(
+                        shared_use_scope_by_local,
+                        first_use_block_by_local,
+                        multiple_use_blocks_by_local,
+                        tracked_drop_local_ids,
+                        parent_scope_by_scope,
+                        target,
+                        block.id,
+                        active_scopes,
+                    );
+                    mir_walk_place_uses(
+                        shared_use_scope_by_local,
+                        first_use_block_by_local,
+                        multiple_use_blocks_by_local,
+                        tracked_drop_local_ids,
+                        parent_scope_by_scope,
+                        place,
+                        block.id,
+                        active_scopes,
+                    );
+                },
+                .AtomicStore(place, value) then {
+                    mir_walk_place_uses(
+                        shared_use_scope_by_local,
+                        first_use_block_by_local,
+                        multiple_use_blocks_by_local,
+                        tracked_drop_local_ids,
+                        parent_scope_by_scope,
+                        place,
+                        block.id,
+                        active_scopes,
+                    );
+                    mir_walk_value_uses(
+                        shared_use_scope_by_local,
+                        first_use_block_by_local,
+                        multiple_use_blocks_by_local,
+                        tracked_drop_local_ids,
+                        parent_scope_by_scope,
+                        value,
+                        block.id,
+                        active_scopes,
+                    );
+                },
+                .Exchange(place, old_target, value) then {
+                    mir_record_local_use(
+                        shared_use_scope_by_local,
+                        first_use_block_by_local,
+                        multiple_use_blocks_by_local,
+                        tracked_drop_local_ids,
+                        parent_scope_by_scope,
+                        old_target,
+                        block.id,
+                        active_scopes,
+                    );
+                    mir_walk_place_uses(
+                        shared_use_scope_by_local,
+                        first_use_block_by_local,
+                        multiple_use_blocks_by_local,
+                        tracked_drop_local_ids,
+                        parent_scope_by_scope,
+                        place,
+                        block.id,
+                        active_scopes,
+                    );
+                    mir_walk_value_uses(
+                        shared_use_scope_by_local,
+                        first_use_block_by_local,
+                        multiple_use_blocks_by_local,
+                        tracked_drop_local_ids,
+                        parent_scope_by_scope,
+                        value,
+                        block.id,
+                        active_scopes,
+                    );
+                },
+                .Drop(place) then mir_walk_place_uses(
+                    shared_use_scope_by_local,
+                    first_use_block_by_local,
+                    multiple_use_blocks_by_local,
+                    tracked_drop_local_ids,
+                    parent_scope_by_scope,
+                    place,
+                    block.id,
+                    active_scopes,
+                ),
+                .Retain(value) or .Release(value) or .Evaluate(value) then mir_walk_value_uses(
+                    shared_use_scope_by_local,
+                    first_use_block_by_local,
+                    multiple_use_blocks_by_local,
+                    tracked_drop_local_ids,
+                    parent_scope_by_scope,
+                    value,
+                    block.id,
+                    active_scopes,
+                ),
+                .Lock(lock) or .Unlock(lock) then {
+                    when lock in {
+                        .ObjectLock(handle) then mir_record_local_use(
+                            shared_use_scope_by_local,
+                            first_use_block_by_local,
+                            multiple_use_blocks_by_local,
+                            tracked_drop_local_ids,
+                            parent_scope_by_scope,
+                            handle,
+                            block.id,
+                            active_scopes,
+                        ),
+                        .GlobalLock(_) then {},
+                    };
+                },
+                .DebugSource(_) then {},
+            };
+        };
+        when block.terminator in {
+            .Branch(condition, _, _) then mir_walk_operand_uses(
+                shared_use_scope_by_local,
+                first_use_block_by_local,
+                multiple_use_blocks_by_local,
+                tracked_drop_local_ids,
+                parent_scope_by_scope,
+                condition,
+                block.id,
+                active_scopes,
+            ),
+            .SwitchValue(operand, _, _) then mir_walk_operand_uses(
+                shared_use_scope_by_local,
+                first_use_block_by_local,
+                multiple_use_blocks_by_local,
+                tracked_drop_local_ids,
+                parent_scope_by_scope,
+                operand,
+                block.id,
+                active_scopes,
+            ),
+            .ReturnValue(operand) then when operand in {
+                .Some(op) then mir_walk_operand_uses(
+                    shared_use_scope_by_local,
+                    first_use_block_by_local,
+                    multiple_use_blocks_by_local,
+                    tracked_drop_local_ids,
+                    parent_scope_by_scope,
+                    op,
+                    block.id,
+                    active_scopes,
+                ),
+                .None() then {},
+            },
+            _ then {},
+        }
+    };
+    for local in function.locals then {
+        when tracked_drop_local_ids.get(local.id.raw_value) in {
+            .Some(_) then {
+                let mutable scope = when declared_scope_by_local.get(local.id.raw_value) in {
+                    .Some(scope_id) then Option[MIRScopeID].Some(scope_id),
+                    .None() then Option[MIRScopeID].None(),
+                };
+                let shared_use_scope_opt = shared_use_scope_by_local.get(
+                    local.id.raw_value,
+                );
+                while scope is .Some(_) then {
+                    let scope_id = scope or else MIRScopeID(0);
+                    when shared_use_scope_opt in {
+                        .Some(shared_use_scope) then {
+                            if shared_use_scope.raw_value == scope_id.raw_value then {
+                                break;
+                            };
+                            scope = mir_parent_scope(parent_scope_by_scope, scope_id);
+                        },
+                        .None() then {
+                            if local.storage is .Local() then {
+                                break;
+                            };
+                            scope = mir_parent_scope(parent_scope_by_scope, scope_id);
+                        },
+                    };
+                };
+                when scope in {
+                    .Some(scope_id) then {
+                        let mutable scoped_locals = locals_by_scope.get(
+                            scope_id.raw_value,
+                        ) or else List[MIRLocalID].new();
+                        scoped_locals.push(local.id);
+                        locals_by_scope.insert(scope_id.raw_value, scoped_locals);
+                    },
+                    .None() then root_locals.push(local.id),
+                };
+            },
+            .None() then {},
+        };
+    };
+    for local in function.locals then {
+        if local.storage is not .Parameter() and is not .Capture() and not mir_void_or_never(
+            local.local_type,
+        ) then {
+            let has_init_flag = tracked_init_locals.get(local.id.raw_value) or else false;
+            let can_block_local = if not has_init_flag then when declared_block_by_local.get(
+                local.id.raw_value,
+            ) in {
+                .Some(declaration_block) then when first_use_block_by_local.get(
+                    local.id.raw_value,
+                ) in {
+                    .Some(first_use_block) then first_use_block == declaration_block.raw_value and not (multiple_use_blocks_by_local.get(
+                        local.id.raw_value,
+                    ) or else false),
+                    .None() then false,
+                },
+                .None() then false,
+            } else false;
+            if can_block_local then {
+                when declared_block_by_local.get(local.id.raw_value) in {
+                    .Some(declaration_block) then {
+                        let mutable block_locals = block_local_declarations_by_block.get(
+                            declaration_block.raw_value,
+                        ) or else List[MIRLocalID].new();
+                        block_locals.push(local.id);
+                        block_local_declarations_by_block.insert(
+                            declaration_block.raw_value,
+                            block_locals,
+                        );
+                        block_local_declaration_locals.insert(local.id.raw_value, true);
+                    },
+                    .None() then hoisted_declaration_locals.push(local.id),
+                };
+            } else {
+                hoisted_declaration_locals.push(local.id);
+            };
+        };
+    };
+    return MIRLocalLifetimePlan(
+        root_locals,
+        locals_by_scope,
+        hoisted_declaration_locals,
+        block_local_declarations_by_block,
+        block_local_declaration_locals,
+    );
+};
+
+private let mir_add_move_copy_site(
+    copy_sites: Dict[Int, List[MIRMoveBlockPos]],
+    local_id: MIRLocalID,
+    block_index: Int,
+    statement_index: Int,
+): Void = {
+    let mutable sites = copy_sites.get(local_id.raw_value)
+        or else List[MIRMoveBlockPos].new();
+    sites.push(MIRMoveBlockPos(block_index, statement_index));
+    copy_sites.insert(local_id.raw_value, sites);
+};
+
+private let borrowed_slots_to_param_slots(
+    function: MIRFunction,
+    borrowed_slots: Dict[String, Bool],
+): Dict[Int, Bool] = {
+    let mutable result = Dict[Int, Bool].new();
+    let mutable param_index = 0;
+    for local in function.locals then {
+        if local.storage is .Parameter() then {
+            let key = "\(function.identifier.def_id.id)|\(param_index)";
+            if borrowed_slots.get(key) is .Some(_) then {
+                result.insert(param_index, true);
+            };
+            param_index += 1;
+        };
+    };
+    return result;
+};
+
+private let mir_place_root_local_for_move(place: MIRPlace): Option[MIRLocalID] = {
+    return when place in {
+        .Local(local_id) then Option[MIRLocalID].Some(local_id),
+        .Field(base, _) or .EnumPayload(base, _, _, _, _) then mir_place_root_local_for_move(
+            base,
+        ),
+        .Global(_) or .Deref(_, _) or .PointerElement(_, _) then Option[MIRLocalID].None(),
+    };
+};
+
+private let mir_scan_move_value(
+    value: MIRValue,
+    copy_sites: Dict[Int, List[MIRMoveBlockPos]],
+    consumed: Dict[Int, Bool],
+    projection_risk: Dict[Int, Bool],
+    borrowed_slots: Dict[String, Bool],
+    block_index: Int,
+    statement_index: Int,
+): Void = {
+    when value in {
+        .Operand(operand) then {
+            when operand in {
+                .Local(local_id) then {
+                    let mutable sites = copy_sites.get(local_id.raw_value)
+                        or else List[MIRMoveBlockPos].new();
+                    sites.push(MIRMoveBlockPos(block_index, statement_index));
+                    copy_sites.insert(local_id.raw_value, sites);
+                },
+                _ then {},
+            };
+        },
+        .PlaceRead(place, ownership) then {
+            when place in {
+                .Local(local_id) then {
+                    if ownership is .Copy() then {
+                        let mutable sites = copy_sites.get(local_id.raw_value)
+                            or else List[MIRMoveBlockPos].new();
+                        sites.push(MIRMoveBlockPos(block_index, statement_index));
+                        copy_sites.insert(local_id.raw_value, sites);
+                    } else if ownership is .Move() or ownership is .Take() then {
+                        consumed.insert(local_id.raw_value, true);
+                    } else {
+                        projection_risk.insert(local_id.raw_value, true);
+                    };
+                },
+                _ then {
+                    when mir_place_root_local_for_move(place) in {
+                        .Some(root) then projection_risk.insert(root.raw_value, true),
+                        .None() then {},
+                    };
+                },
+            };
+        },
+        .Ref(place, _, allocation) then {
+            when mir_place_root_local_for_move(place) in {
+                .Some(root) then {
+                    projection_risk.insert(root.raw_value, true);
+                    if allocation is .HeapOwnedMove() then {
+                        consumed.insert(root.raw_value, true);
+                    };
+                },
+                .None() then {},
+            };
+        },
+        .Pointer(place) then {
+            when mir_place_root_local_for_move(place) in {
+                .Some(root) then projection_risk.insert(root.raw_value, true),
+                .None() then {},
+            };
+        },
+        .Binary(operation) then {
+            when operation.left in {
+                .Local(local_id) then {
+                    let mutable sites = copy_sites.get(local_id.raw_value)
+                        or else List[MIRMoveBlockPos].new();
+                    sites.push(MIRMoveBlockPos(block_index, statement_index));
+                    copy_sites.insert(local_id.raw_value, sites);
+                },
+                _ then {},
+            };
+            when operation.right in {
+                .Local(local_id) then {
+                    let mutable sites = copy_sites.get(local_id.raw_value)
+                        or else List[MIRMoveBlockPos].new();
+                    sites.push(MIRMoveBlockPos(block_index, statement_index));
+                    copy_sites.insert(local_id.raw_value, sites);
+                },
+                _ then {},
+            };
+        },
+        .Unary(operation) then {
+            when operation.operand in {
+                .Local(local_id) then {
+                    let mutable sites = copy_sites.get(local_id.raw_value)
+                        or else List[MIRMoveBlockPos].new();
+                    sites.push(MIRMoveBlockPos(block_index, statement_index));
+                    copy_sites.insert(local_id.raw_value, sites);
+                },
+                _ then {},
+            };
+        },
+        .Call(call) then {
+            let mutable callee_def_id = UInt(0);
+            when call.callee in {
+                .Function(symbol) then {
+                    callee_def_id = symbol.def_id.id;
+                },
+                _ then {},
+            };
+            for pair in call.arguments.lazy().enumerate() then {
+                let slot_key = "\(callee_def_id)|\(pair.first)";
+                if borrowed_slots.get(slot_key) is .Some(_) then {
+                    mir_scan_move_value(
+                        pair.second,
+                        copy_sites,
+                        consumed,
+                        projection_risk,
+                        borrowed_slots,
+                        block_index,
+                        statement_index,
+                    );
+                } else {
+                    mir_scan_move_value(
+                        pair.second,
+                        copy_sites,
+                        consumed,
+                        projection_risk,
+                        borrowed_slots,
+                        block_index,
+                        statement_index,
+                    );
+                };
+            };
+        },
+        .Aggregate(aggregate) then {
+            for field in aggregate.fields then {
+                mir_scan_move_value(
+                    field,
+                    copy_sites,
+                    consumed,
+                    projection_risk,
+                    borrowed_slots,
+                    block_index,
+                    statement_index,
+                );
+            };
+        },
+        .EnumCase(construction) then {
+            for argument in construction.arguments then {
+                mir_scan_move_value(
+                    argument,
+                    copy_sites,
+                    consumed,
+                    projection_risk,
+                    borrowed_slots,
+                    block_index,
+                    statement_index,
+                );
+            };
+        },
+        .EnumTag(tag) then mir_scan_move_value(
+            tag.subject,
+            copy_sites,
+            consumed,
+            projection_risk,
+            borrowed_slots,
+            block_index,
+            statement_index,
+        ),
+        .TraitObjectConversion(conversion) then mir_scan_move_value(
+            conversion.inner,
+            copy_sites,
+            consumed,
+            projection_risk,
+            borrowed_slots,
+            block_index,
+            statement_index,
+        ),
+        .TraitMethodCall(call) then {
+            mir_scan_move_value(
+                call.receiver,
+                copy_sites,
+                consumed,
+                projection_risk,
+                borrowed_slots,
+                block_index,
+                statement_index,
+            );
+            for argument in call.arguments then {
+                mir_scan_move_value(
+                    argument,
+                    copy_sites,
+                    consumed,
+                    projection_risk,
+                    borrowed_slots,
+                    block_index,
+                    statement_index,
+                );
+            };
+        },
+        .Cast(operand, _, _) then {
+            when operand in {
+                .Local(local_id) then {
+                    let mutable sites = copy_sites.get(local_id.raw_value)
+                        or else List[MIRMoveBlockPos].new();
+                    sites.push(MIRMoveBlockPos(block_index, statement_index));
+                    copy_sites.insert(local_id.raw_value, sites);
+                },
+                _ then {},
+            };
+        },
+        .Intrinsic(node) then {
+            when node in {
+                .FixedArrayLiteral(_, elements) then {
+                    for element in elements then {
+                        mir_scan_move_value(
+                            element,
+                            copy_sites,
+                            consumed,
+                            projection_risk,
+                            borrowed_slots,
+                            block_index,
+                            statement_index,
+                        );
+                    };
+                },
+                _ then {},
+            };
+        },
+        .Lambda(lambda) then {
+            for source in lambda.capture_sources then {
+                when mir_place_root_local_for_move(source) in {
+                    .Some(root) then projection_risk.insert(root.raw_value, true),
+                    .None() then {},
+                };
+            };
+        },
+    };
+};
+
+private let mir_compute_move_alias_slot_plan(
+    function: MIRFunction,
+    tracked_init: Dict[Int, Bool],
+    non_owning: Dict[Int, Bool],
+    borrowed_slots: Dict[String, Bool],
+    impure_function_ids: Dict[UInt, Bool],
+    observable_drop_defs: Dict[UInt, Bool],
+): MIRFunctionOwnershipPlan = {
+    let mutable local_by_id = Dict[Int, MIRLocal].new();
+    let mutable tracked_move_local_ids = Set[Int].new();
+    for local in function.locals then {
+        local_by_id.insert(local.id.raw_value, local);
+        if tracked_init.get(local.id.raw_value) is .Some(_)
+            or non_owning.get(local.id.raw_value) is .Some(_) then {
+            tracked_move_local_ids.insert(local.id.raw_value);
+        };
+    };
+    let move_table = build_move_use_table(
+        function,
+        local_by_id,
+        tracked_move_local_ids,
+        borrowed_slots,
+    );
+    let move_designations = compute_move_designations(
+        observable_drop_defs,
+        function,
+        move_table,
+        tracked_init,
+        non_owning,
+    );
+    let alias_locals = compute_alias_locals(
+        function,
+        move_table,
+        tracked_init,
+        non_owning,
+        move_designations,
+    );
+    let slot_elision_locals = compute_slot_load_elisions(
+        function,
+        borrowed_slots,
+        impure_function_ids,
+    );
+
+    let mutable effective_tracked_init = Dict[Int, Bool].new();
+    for entry in tracked_init.iterator() then {
+        effective_tracked_init.insert(entry.first, true);
+    };
+    let mutable effective_non_owning = Dict[Int, Bool].new();
+    for entry in non_owning.iterator() then {
+        effective_non_owning.insert(entry.first, true);
+    };
+    for entry in alias_locals.iterator() then {
+        let _ = effective_tracked_init.remove(entry.first);
+        effective_non_owning.insert(entry.first, true);
+    };
+    for entry in slot_elision_locals.iterator() then {
+        let _ = effective_tracked_init.remove(entry.first);
+        effective_non_owning.insert(entry.first, true);
+    };
+
+    let lifetime = build_mir_lifetime_plan(function, effective_tracked_init);
+    return MIRFunctionOwnershipPlan(
+        effective_non_owning,
+        effective_tracked_init,
+        lifetime,
+        borrowed_slots_to_param_slots(function, borrowed_slots),
+        alias_locals,
+        move_designations,
+        slot_elision_locals,
+        mir_address_taken_locals(function),
+    );
+};
+
 private let build_mir_function_ownership_plan(
     function: MIRFunction,
     context: CompilerContext,
     borrowed_slots: Dict[String, Bool],
+    impure_function_ids: Dict[UInt, Bool],
+    observable_drop_defs: Dict[UInt, Bool],
 ): MIRFunctionOwnershipPlan = {
     let mutable non_owning = Dict[Int, Bool].new();
     let mutable tracked_init = Dict[Int, Bool].new();
-    let mutable borrowed_param_slots = Dict[Int, Bool].new();
-    let mutable alias_locals = Dict[Int, Bool].new();
+    let mutable local_by_id = Dict[Int, MIRLocal].new();
+    for local in function.locals then {
+        local_by_id.insert(local.id.raw_value, local);
+    };
 
     let mutable param_index = 0;
     for local in function.locals then {
@@ -296,7 +1530,6 @@ private let build_mir_function_ownership_plan(
         if mir_borrowed_type(local.local_type)
             or borrowed_slots.get(slot_key) is .Some(_) then {
                 non_owning.insert(local.id.raw_value, true);
-                borrowed_param_slots.insert(param_index, true);
             };
             param_index += 1;
         };
@@ -310,9 +1543,14 @@ private let build_mir_function_ownership_plan(
                 .Assign(place, value) then {
                     when place in {
                         .Local(local_id) then {
+                            let target_is_borrowed_type = when local_by_id.get(local_id.raw_value) in {
+                                .Some(local) then mir_borrowed_type(local.local_type),
+                                .None() then false,
+                            };
                             let borrowed_value = when value in {
                                 .Ref(_, _, allocation) then allocation is .StackBorrow(),
-                                .PlaceRead(_, ownership) then ownership is .Borrow(),
+                                .PlaceRead(_, ownership) then ownership is .Borrow()
+                                    and target_is_borrowed_type,
                                 _ then false,
                             };
                             let def_once = (def_counts.get(local_id.raw_value) or else 0) == 1;
@@ -345,7 +1583,6 @@ private let build_mir_function_ownership_plan(
                                 };
                                 if source_is_nonowning then {
                                     non_owning.insert(local_id.raw_value, true);
-                                    alias_locals.insert(local_id.raw_value, true);
                                 };
                             };
                         },
@@ -365,64 +1602,581 @@ private let build_mir_function_ownership_plan(
         };
     };
 
-    let mutable active_scopes = List[MIRScopeID].new();
-    let mutable declared_scope_by_local = Dict[Int, MIRScopeID].new();
-    for block in function.blocks then {
-        for statement in block.statements then {
-            when statement in {
-                .ScopeEnter(scope) then active_scopes.push(scope),
-                .ScopeExit(scope) then {
-                    let mutable i = active_scopes.count();
-                    while i > 0 then {
-                        i -= 1;
-                        if active_scopes[i].raw_value == scope.raw_value then {
-                            active_scopes.remove_at(i);
-                            break;
-                        };
-                    };
-                },
-                .Declare(local_id) then {
-                    if not active_scopes.is_empty() then {
-                        declared_scope_by_local.insert(
-                            local_id.raw_value,
-                            active_scopes[active_scopes.count() - 1],
-                        );
+    return mir_compute_move_alias_slot_plan(
+        function,
+        tracked_init,
+        non_owning,
+        borrowed_slots,
+        impure_function_ids,
+        observable_drop_defs,
+    );
+};
+
+private let mir_is_reference_like_type(t: Type): Bool = {
+    return type_is_tracked_handle(t) or t is .TraitObject(...);
+};
+
+private let mir_type_is_mutable_nominal(context: CompilerContext, t: Type): Bool = {
+    return when t in {
+        .StructureType(def_id) or .EnumType(def_id) or .OpaqueType(def_id) then {
+            context.is_struct_mutable(def_id)
+        },
+        .GenericStruct(template_def_id, _) or .GenericEnum(template_def_id, _) then {
+            template_def_id.is_valid()
+                and context.is_struct_mutable(template_def_id)
+        },
+        _ then false,
+    };
+};
+
+private let mir_type_of_place(
+    place: MIRPlace,
+    local_types: Dict[Int, Type],
+    context: CompilerContext,
+): Type = {
+    return when place in {
+        .Local(local) then local_types.get(local.raw_value) or else Type.Unknown(),
+        .Global(def_id) then context.get_symbol_type(def_id) or else Type.Unknown(),
+        .Field(_, field) then field.symbol_type,
+        .EnumPayload(_, _, _, _, field_type) then field_type,
+        .Deref(_, pointee) then pointee,
+        .PointerElement(_, element) then element,
+    };
+};
+
+private let mir_borrowed_place_is_stable(
+    place: MIRPlace,
+    local_types: Dict[Int, Type],
+    address_taken_local_ids: Set[Int],
+    context: CompilerContext,
+): Bool = {
+    let mutable current = place;
+    while true then {
+        when current in {
+            .Local(local) then {
+                if address_taken_local_ids.contains(local.raw_value) then {
+                    return false;
+                };
+                return when local_types.get(local.raw_value) in {
+                    .Some(local_type) then not mir_is_reference_like_type(local_type),
+                    .None() then false,
+                };
+            },
+            .Field(base, _) or .EnumPayload(base, _, _, _, _) then {
+                let container_type = mir_type_of_place(base, local_types, context);
+                if mir_is_reference_like_type(container_type)
+                    or mir_type_is_mutable_nominal(context, container_type) then {
+                    return false;
+                };
+                current = base;
+            },
+            _ then return false,
+        };
+    };
+    return false;
+};
+
+private let canonicalize_mir_place(
+    place: MIRPlace,
+    function: MIRFunction,
+    plans: Dict[UInt, MIRFunctionOwnershipPlan],
+    context: CompilerContext,
+    borrowed_slots: Dict[String, Bool],
+    impure_function_ids: Dict[UInt, Bool],
+): MIRPlace = {
+    return when place in {
+        .Local(_) or .Global(_) then place,
+        .Field(base, field) then MIRPlace.Field(
+            canonicalize_mir_place(
+                base,
+                function,
+                plans,
+                context,
+                borrowed_slots,
+                impure_function_ids,
+            ),
+            field,
+        ),
+        .EnumPayload(base, case_name, field_name, field_index, field_type) then MIRPlace.EnumPayload(
+            canonicalize_mir_place(
+                base,
+                function,
+                plans,
+                context,
+                borrowed_slots,
+                impure_function_ids,
+            ),
+            case_name,
+            field_name,
+            field_index,
+            field_type,
+        ),
+        .Deref(base, pointee) then MIRPlace.Deref(
+            canonicalize_mir_value(
+                base,
+                function,
+                plans,
+                context,
+                borrowed_slots,
+                impure_function_ids,
+            ),
+            pointee,
+        ),
+        .PointerElement(base, element) then MIRPlace.PointerElement(
+            canonicalize_mir_value(
+                base,
+                function,
+                plans,
+                context,
+                borrowed_slots,
+                impure_function_ids,
+            ),
+            element,
+        ),
+    };
+};
+
+private let canonicalize_mir_call(
+    call: MIRCall,
+    function: MIRFunction,
+    plan: MIRFunctionOwnershipPlan,
+    plans: Dict[UInt, MIRFunctionOwnershipPlan],
+    context: CompilerContext,
+    borrowed_slots: Dict[String, Bool],
+    impure_function_ids: Dict[UInt, Bool],
+): MIRCall = {
+    if call.argument_ownerships.count() != call.arguments.count() then {
+        panic(
+            "internal compiler error: MIR call ownership count mismatch in \(context.symbol_name(function.identifier))",
+        );
+    };
+
+    let mutable callee_def_id = UInt(0);
+    let mutable direct_callee = false;
+    when call.callee in {
+        .Function(symbol) then {
+            callee_def_id = symbol.def_id.id;
+            direct_callee = true;
+        },
+        _ then {},
+    };
+    let callee_is_pure = direct_callee and impure_function_ids.get(callee_def_id) is .None();
+    let view_result = mir_result_borrows_arguments(call.result_type);
+    let local_types = mir_local_type_map(function);
+    let mutable arguments = List[MIRValue].new();
+    let mutable ownerships = List[MIROwnershipUse].new();
+    let mutable protected_borrow_slots = Set[Int].new();
+    for pair in call.arguments.lazy().enumerate() then {
+        let argument = canonicalize_mir_value(
+            pair.second,
+            function,
+            plans,
+            context,
+            borrowed_slots,
+            impure_function_ids,
+        );
+        arguments.push(argument);
+        let mutable ownership = call.argument_ownerships[pair.first];
+        if direct_callee
+            and borrowed_slots.get(borrowed_slot_key(callee_def_id, pair.first)) is .Some(_) then {
+            ownership = MIROwnershipUse.Borrow();
+        };
+        if ownership is .Borrow() then {
+            when argument in {
+                .PlaceRead(place, _) then {
+                    if not view_result
+                        and not callee_is_pure
+                        and not mir_borrowed_place_is_stable(
+                            place,
+                            local_types,
+                            plan.address_taken_local_ids,
+                            context,
+                        ) then {
+                        protected_borrow_slots.insert(pair.first);
                     };
                 },
                 _ then {},
             };
         };
+        ownerships.push(ownership);
     };
-
-    let mutable locals_by_scope = Dict[Int, List[MIRLocalID]].new();
-    let mutable root_locals = List[MIRLocalID].new();
-    let mutable hoisted = List[MIRLocalID].new();
-    for local in function.locals then {
-        if tracked_init.get(local.id.raw_value) is .Some(_) then {
-            root_locals.push(local.id);
-        };
-        if local.storage is not .Parameter()
-            and local.storage is not .Capture()
-            and not mir_void_or_never(local.local_type) then {
-            hoisted.push(local.id);
-        };
-    };
-
-    return MIRFunctionOwnershipPlan(
-        non_owning,
-        tracked_init,
-        MIRLocalLifetimePlan(
-            root_locals,
-            locals_by_scope,
-            hoisted,
-            Dict[Int, List[MIRLocalID]].new(),
-            Dict[Int, Bool].new(),
-        ),
-        borrowed_param_slots,
-        alias_locals,
-        Dict[Int, MIRMoveBlockPos].new(),
-        Dict[Int, Bool].new(),
+    return MIRCall(
+        call.callee,
+        arguments,
+        ownerships,
+        protected_borrow_slots,
+        call.result_type,
     );
+};
+
+private let canonicalize_mir_intrinsic(
+    node: MIRIntrinsic,
+    function: MIRFunction,
+    plans: Dict[UInt, MIRFunctionOwnershipPlan],
+    context: CompilerContext,
+    borrowed_slots: Dict[String, Bool],
+    impure_function_ids: Dict[UInt, Bool],
+): MIRIntrinsic = {
+    let canon: (MIRValue) -> MIRValue = (value) => canonicalize_mir_value(
+        value,
+        function,
+        plans,
+        context,
+        borrowed_slots,
+        impure_function_ids,
+    );
+    return when node in {
+        .AllocMemory(count, result_type) then MIRIntrinsic.AllocMemory(
+            canon(count),
+            result_type,
+        ),
+        .AllocString(len, result_type) then MIRIntrinsic.AllocString(
+            canon(len),
+            result_type,
+        ),
+        .AllocBlock(capacity, element_type, result_type) then MIRIntrinsic.AllocBlock(
+            canon(capacity),
+            element_type,
+            result_type,
+        ),
+        .EmptyBlock(result_type) then MIRIntrinsic.EmptyBlock(result_type),
+        .DeallocMemory(pointer) then MIRIntrinsic.DeallocMemory(canon(pointer)),
+        .CopyMemory(destination, source, count) then MIRIntrinsic.CopyMemory(
+            canon(destination),
+            canon(source),
+            canon(count),
+        ),
+        .MoveMemory(destination, source, count) then MIRIntrinsic.MoveMemory(
+            canon(destination),
+            canon(source),
+            canon(count),
+        ),
+        .CompareMemory(left, right, count) then MIRIntrinsic.CompareMemory(
+            canon(left),
+            canon(right),
+            canon(count),
+        ),
+        .EmptyWeakRef(result_type) then MIRIntrinsic.EmptyWeakRef(result_type),
+        .DowngradeRef(value, result_type) then MIRIntrinsic.DowngradeRef(
+            canon(value),
+            result_type,
+        ),
+        .UpgradeRef(value, result_type) then MIRIntrinsic.UpgradeRef(
+            canon(value),
+            result_type,
+        ),
+        .TraitObjectMatches(
+            value,
+            trait_name,
+            trait_def_id,
+            trait_type_args,
+            concrete_type,
+        ) then MIRIntrinsic.TraitObjectMatches(
+            canon(value),
+            trait_name,
+            trait_def_id,
+            trait_type_args,
+            concrete_type,
+        ),
+        .TraitObjectDowncast(value, result_type) then MIRIntrinsic.TraitObjectDowncast(
+            canon(value),
+            result_type,
+        ),
+        .InitMemory(pointer, value) then MIRIntrinsic.InitMemory(
+            canon(pointer),
+            canon(value),
+        ),
+        .DeinitMemory(pointer) then MIRIntrinsic.DeinitMemory(canon(pointer)),
+        .TakeMemory(pointer, result_type) then MIRIntrinsic.TakeMemory(
+            canon(pointer),
+            result_type,
+        ),
+        .NullPtr(result_type) then MIRIntrinsic.NullPtr(result_type),
+        .FixedArrayLiteral(result_type, elements) then {
+            let mutable result = List[MIRValue].new();
+            for element in elements then {
+                result.push(canon(element));
+            };
+            MIRIntrinsic.FixedArrayLiteral(result_type, result)
+        },
+        .SpawnParallel(out_handle, out_tid, closure, stack_size) then MIRIntrinsic.SpawnParallel(
+            canon(out_handle),
+            canon(out_tid),
+            canon(closure),
+            canon(stack_size),
+        ),
+        .SpawnConcurrent(out_handle, out_tid, closure, stack_size) then MIRIntrinsic.SpawnConcurrent(
+            canon(out_handle),
+            canon(out_tid),
+            canon(closure),
+            canon(stack_size),
+        ),
+    };
+};
+
+private let canonicalize_mir_value(
+    value: MIRValue,
+    function: MIRFunction,
+    plans: Dict[UInt, MIRFunctionOwnershipPlan],
+    context: CompilerContext,
+    borrowed_slots: Dict[String, Bool],
+    impure_function_ids: Dict[UInt, Bool],
+): MIRValue = {
+    let plan = plans.get(function.identifier.def_id.id) or else panic(
+        "internal compiler error: MIR ownership plan missing for \(context.symbol_name(function.identifier))",
+    );
+    return when value in {
+        .Operand(_) or .Binary(_) or .Unary(_) or .Cast(_, _, _) then value,
+        .PlaceRead(place, ownership) then MIRValue.PlaceRead(
+            canonicalize_mir_place(
+                place,
+                function,
+                plans,
+                context,
+                borrowed_slots,
+                impure_function_ids,
+            ),
+            ownership,
+        ),
+        .Call(call) then MIRValue.Call(
+            canonicalize_mir_call(
+                call,
+                function,
+                plan,
+                plans,
+                context,
+                borrowed_slots,
+                impure_function_ids,
+            ),
+        ),
+        .Aggregate(aggregate) then {
+            let mutable fields = List[MIRValue].new();
+            for field in aggregate.fields then {
+                fields.push(
+                    canonicalize_mir_value(
+                        field,
+                        function,
+                        plans,
+                        context,
+                        borrowed_slots,
+                        impure_function_ids,
+                    ),
+                );
+            };
+            MIRValue.Aggregate(MIRAggregate(
+                aggregate.aggregate_type,
+                fields,
+                aggregate.field_ownerships,
+            ))
+        },
+        .EnumCase(construction) then {
+            let mutable arguments = List[MIRValue].new();
+            for argument in construction.arguments then {
+                arguments.push(
+                    canonicalize_mir_value(
+                        argument,
+                        function,
+                        plans,
+                        context,
+                        borrowed_slots,
+                        impure_function_ids,
+                    ),
+                );
+            };
+            MIRValue.EnumCase(MIREnumConstruction(
+                construction.enum_type,
+                construction.case_name,
+                arguments,
+            ))
+        },
+        .EnumTag(tag) then MIRValue.EnumTag(MIREnumTag(
+            canonicalize_mir_value(
+                tag.subject,
+                function,
+                plans,
+                context,
+                borrowed_slots,
+                impure_function_ids,
+            ),
+            tag.enum_type,
+        )),
+        .TraitObjectConversion(conversion) then MIRValue.TraitObjectConversion(
+            MIRTraitObjectConversion(
+                canonicalize_mir_value(
+                    conversion.inner,
+                    function,
+                    plans,
+                    context,
+                    borrowed_slots,
+                    impure_function_ids,
+                ),
+                conversion.source_ownership,
+                conversion.trait_name,
+                conversion.trait_def_id,
+                conversion.trait_type_args,
+                conversion.concrete_type,
+                conversion.result_type,
+            ),
+        ),
+        .TraitMethodCall(call) then {
+            let receiver = canonicalize_mir_value(
+                call.receiver,
+                function,
+                plans,
+                context,
+                borrowed_slots,
+                impure_function_ids,
+            );
+            let mutable arguments = List[MIRValue].new();
+            for argument in call.arguments then {
+                arguments.push(
+                    canonicalize_mir_value(
+                        argument,
+                        function,
+                        plans,
+                        context,
+                        borrowed_slots,
+                        impure_function_ids,
+                    ),
+                );
+            };
+            MIRValue.TraitMethodCall(MIRTraitMethodCall(
+                receiver,
+                call.receiver_ownership,
+                call.trait_name,
+                call.trait_def_id,
+                call.trait_type_args,
+                call.method_name,
+                call.method_index,
+                arguments,
+                call.argument_ownerships,
+                call.result_type,
+            ))
+        },
+        .Ref(place, kind, allocation) then MIRValue.Ref(
+            canonicalize_mir_place(
+                place,
+                function,
+                plans,
+                context,
+                borrowed_slots,
+                impure_function_ids,
+            ),
+            kind,
+            allocation,
+        ),
+        .Pointer(place) then MIRValue.Pointer(
+            canonicalize_mir_place(
+                place,
+                function,
+                plans,
+                context,
+                borrowed_slots,
+                impure_function_ids,
+            ),
+        ),
+        .Intrinsic(node) then MIRValue.Intrinsic(
+            canonicalize_mir_intrinsic(
+                node,
+                function,
+                plans,
+                context,
+                borrowed_slots,
+                impure_function_ids,
+            ),
+        ),
+        .Lambda(lambda) then {
+            canonicalize_mir_function_calls(
+                lambda.function,
+                plans,
+                context,
+                borrowed_slots,
+                impure_function_ids,
+            );
+            MIRValue.Lambda(MIRLambda(
+                lambda.params,
+                lambda.captures,
+                lambda.capture_sources,
+                lambda.function,
+                lambda.lambda_type,
+            ))
+        },
+    };
+};
+
+private let canonicalize_mir_statement(
+    statement: MIRStatement,
+    function: MIRFunction,
+    plans: Dict[UInt, MIRFunctionOwnershipPlan],
+    context: CompilerContext,
+    borrowed_slots: Dict[String, Bool],
+    impure_function_ids: Dict[UInt, Bool],
+): MIRStatement = {
+    let canon_place: (MIRPlace) -> MIRPlace = (place) => canonicalize_mir_place(
+        place,
+        function,
+        plans,
+        context,
+        borrowed_slots,
+        impure_function_ids,
+    );
+    let canon_value: (MIRValue) -> MIRValue = (value) => canonicalize_mir_value(
+        value,
+        function,
+        plans,
+        context,
+        borrowed_slots,
+        impure_function_ids,
+    );
+    return when statement in {
+        .Declare(_) or .Lock(_) or .Unlock(_) or .ScopeEnter(_) or .ScopeExit(_) or .DebugSource(_) then statement,
+        .Assign(place, value) then MIRStatement.Assign(
+            canon_place(place),
+            canon_value(value),
+        ),
+        .AtomicLoad(target, place) then MIRStatement.AtomicLoad(
+            target,
+            canon_place(place),
+        ),
+        .AtomicStore(place, value) then MIRStatement.AtomicStore(
+            canon_place(place),
+            canon_value(value),
+        ),
+        .Exchange(place, old_target, value) then MIRStatement.Exchange(
+            canon_place(place),
+            old_target,
+            canon_value(value),
+        ),
+        .Drop(place) then MIRStatement.Drop(canon_place(place)),
+        .Retain(value) then MIRStatement.Retain(canon_value(value)),
+        .Release(value) then MIRStatement.Release(canon_value(value)),
+        .Evaluate(value) then MIRStatement.Evaluate(canon_value(value)),
+    };
+};
+
+private let canonicalize_mir_function_calls(
+    function: MIRFunction,
+    plans: Dict[UInt, MIRFunctionOwnershipPlan],
+    context: CompilerContext,
+    borrowed_slots: Dict[String, Bool],
+    impure_function_ids: Dict[UInt, Bool],
+): Void = {
+    for block in function.blocks then {
+        let mutable statements = List[MIRStatement].new();
+        for statement in block.statements then {
+            statements.push(
+                canonicalize_mir_statement(
+                    statement,
+                    function,
+                    plans,
+                    context,
+                    borrowed_slots,
+                    impure_function_ids,
+                ),
+            );
+        };
+        block.statements = statements;
+    };
 };
 
 private let collect_mir_lambda_plans(
@@ -430,6 +2184,8 @@ private let collect_mir_lambda_plans(
     plans: Dict[UInt, MIRFunctionOwnershipPlan],
     context: CompilerContext,
     borrowed_slots: Dict[String, Bool],
+    impure_function_ids: Dict[UInt, Bool],
+    observable_drop_defs: Dict[UInt, Bool],
 ): Void = {
     when value in {
         .Lambda(lambda) then {
@@ -439,213 +2195,165 @@ private let collect_mir_lambda_plans(
                     lambda.function,
                     context,
                     borrowed_slots,
+                    impure_function_ids,
+                    observable_drop_defs,
                 ),
+            );
+            collect_mir_function_lambda_plans(
+                lambda.function,
+                plans,
+                context,
+                borrowed_slots,
+                impure_function_ids,
+                observable_drop_defs,
             );
         },
         .Call(call) then {
             for argument in call.arguments then {
-            collect_mir_lambda_plans(argument, plans, context, borrowed_slots);
+            collect_mir_lambda_plans(
+                argument,
+                plans,
+                context,
+                borrowed_slots,
+                impure_function_ids,
+                observable_drop_defs,
+            );
             };
         },
         .Aggregate(aggregate) then {
             for field in aggregate.fields then {
-                collect_mir_lambda_plans(field, plans, context, borrowed_slots);
+                collect_mir_lambda_plans(
+                    field,
+                    plans,
+                    context,
+                    borrowed_slots,
+                    impure_function_ids,
+                    observable_drop_defs,
+                );
             };
         },
         .EnumCase(construction) then {
             for argument in construction.arguments then {
-                collect_mir_lambda_plans(argument, plans, context, borrowed_slots);
+                collect_mir_lambda_plans(
+                    argument,
+                    plans,
+                    context,
+                    borrowed_slots,
+                    impure_function_ids,
+                    observable_drop_defs,
+                );
             };
         },
-        .EnumTag(tag) then collect_mir_lambda_plans(tag.subject, plans, context, borrowed_slots),
+        .EnumTag(tag) then collect_mir_lambda_plans(
+            tag.subject,
+            plans,
+            context,
+            borrowed_slots,
+            impure_function_ids,
+            observable_drop_defs,
+        ),
         .TraitObjectConversion(conversion) then collect_mir_lambda_plans(
             conversion.inner,
             plans,
             context,
             borrowed_slots,
+            impure_function_ids,
+            observable_drop_defs,
         ),
         .TraitMethodCall(call) then {
-            collect_mir_lambda_plans(call.receiver, plans, context, borrowed_slots);
+            collect_mir_lambda_plans(
+                call.receiver,
+                plans,
+                context,
+                borrowed_slots,
+                impure_function_ids,
+                observable_drop_defs,
+            );
             for argument in call.arguments then {
-                collect_mir_lambda_plans(argument, plans, context, borrowed_slots);
+                collect_mir_lambda_plans(
+                    argument,
+                    plans,
+                    context,
+                    borrowed_slots,
+                    impure_function_ids,
+                    observable_drop_defs,
+                );
             };
         },
         _ then {},
     };
 };
 
-/// Build the MIRProgram-level canonical ownership plan index.
-public let canonicalize_mir_ownership(program: MIRProgram): MIRProgram = {
-    let mutable plans = Dict[UInt, MIRFunctionOwnershipPlan].new();
-    let mutable borrowed_slots = Dict[String, Bool].new();
-    for function in program.functions then {
-        for block in function.blocks then {
-            for statement in block.statements then {
-                let mutable values = List[MIRValue].new();
-                when statement in {
-                    .Assign(_, value) or .AtomicStore(_, value) or
-                    .Retain(value) or .Release(value) or .Evaluate(value) then values.push(
-                        value,
-                    ),
-                    .Exchange(_, _, value) then values.push(value),
-                    _ then {},
-                };
-                for value in values then {
-                    mir_collect_call_borrowed_slots(value, borrowed_slots);
-                };
+private let collect_mir_function_lambda_plans(
+    function: MIRFunction,
+    plans: Dict[UInt, MIRFunctionOwnershipPlan],
+    context: CompilerContext,
+    borrowed_slots: Dict[String, Bool],
+    impure_function_ids: Dict[UInt, Bool],
+    observable_drop_defs: Dict[UInt, Bool],
+): Void = {
+    for block in function.blocks then {
+        for statement in block.statements then {
+            when statement in {
+                .Assign(_, value) or .AtomicStore(_, value) or
+                .Retain(value) or .Release(value) or .Evaluate(value) then collect_mir_lambda_plans(
+                    value,
+                    plans,
+                    context,
+                    borrowed_slots,
+                    impure_function_ids,
+                    observable_drop_defs,
+                ),
+                .Exchange(_, _, value) then collect_mir_lambda_plans(
+                    value,
+                    plans,
+                    context,
+                    borrowed_slots,
+                    impure_function_ids,
+                    observable_drop_defs,
+                ),
+                _ then {},
             };
         };
     };
+};
+
+/// Build the MIRProgram-level canonical ownership plan index.
+public let canonicalize_mir_ownership(program: MIRProgram): MIRProgram = {
+    let mutable plans = Dict[UInt, MIRFunctionOwnershipPlan].new();
+    let observable_drop_defs = compute_observable_drop_defs(program);
+    let mutable borrowed_slots = compute_borrowed_param_slots(
+        program,
+        observable_drop_defs,
+    );
+    let impure_function_ids = compute_impure_function_ids(program);
     for function in program.functions then {
-        let mutable non_owning = Dict[Int, Bool].new();
-        let mutable tracked_init = Dict[Int, Bool].new();
-        let mutable borrowed_param_slots = Dict[Int, Bool].new();
-        let mutable alias_locals = Dict[Int, Bool].new();
-
-        let mutable param_index = 0;
-        for local in function.locals then {
-            if local.storage is .Parameter() then {
-                let slot_key = "\(function.identifier.def_id.id)|\(param_index)";
-                if mir_borrowed_type(local.local_type)
-                    or borrowed_slots.get(slot_key) is .Some(_) then {
-                    non_owning.insert(local.id.raw_value, true);
-                    borrowed_param_slots.insert(param_index, true);
-                };
-                param_index += 1;
-            };
-        };
-
-        let mutable def_counts = Dict[Int, Int].new();
-        mir_count_assignment_defs(function, def_counts);
-        for block in function.blocks then {
-            for statement in block.statements then {
-                when statement in {
-                    .Assign(place, value) then {
-                        when place in {
-                            .Local(local_id) then {
-                                let borrowed_value = when value in {
-                                    .Ref(_, _, allocation) then allocation is .StackBorrow(),
-                                    .PlaceRead(_, ownership) then ownership is .Borrow(),
-                                    _ then false,
-                                };
-                                let def_once = (def_counts.get(local_id.raw_value) or else 0) == 1;
-                                if borrowed_value
-                                    and def_once
-                                    and not mir_alias_disqualified(function, local_id) then {
-                                    let mutable source_is_nonowning = false;
-                                    when value in {
-                                        .PlaceRead(source_place, _) then {
-                                            when mir_place_root_local(source_place) in {
-                                                .Some(source_id) then {
-                                                    if non_owning.get(source_id.raw_value) is .Some(_) then {
-                                                        source_is_nonowning = true;
-                                                    };
-                                                },
-                                                .None() then {},
-                                            };
-                                        },
-                                        .Ref(place, _, _) then {
-                                            when mir_place_root_local(place) in {
-                                                .Some(source_id) then {
-                                                    if non_owning.get(source_id.raw_value) is .Some(_) then {
-                                                        source_is_nonowning = true;
-                                                    };
-                                                },
-                                                .None() then {},
-                                            };
-                                        },
-                                        _ then {},
-                                    };
-                                    if source_is_nonowning then {
-                                        non_owning.insert(local_id.raw_value, true);
-                                        alias_locals.insert(local_id.raw_value, true);
-                                    };
-                                };
-                            },
-                            _ then {},
-                        };
-                    },
-                    _ then {},
-                };
-            };
-        };
-
-        for local in function.locals then {
-            if non_owning.get(local.id.raw_value) is .None()
-                and type_needs_drop(local.local_type)
-                and local.storage is not .Capture() then {
-                tracked_init.insert(local.id.raw_value, true);
-            };
-        };
-
-        let mutable active_scopes = List[MIRScopeID].new();
-        let mutable declared_scope_by_local = Dict[Int, MIRScopeID].new();
-        for block in function.blocks then {
-            for statement in block.statements then {
-                when statement in {
-                    .ScopeEnter(scope) then active_scopes.push(scope),
-                    .ScopeExit(scope) then {
-                        let mutable i = active_scopes.count();
-                        while i > 0 then {
-                            i -= 1;
-                            if active_scopes[i].raw_value == scope.raw_value then {
-                                active_scopes.remove_at(i);
-                                break;
-                            };
-                        };
-                    },
-                    .Declare(local_id) then {
-                        if not active_scopes.is_empty() then {
-                            declared_scope_by_local.insert(
-                                local_id.raw_value,
-                                active_scopes[active_scopes.count() - 1],
-                            );
-                        };
-                    },
-                    _ then {},
-                };
-            };
-        };
-
-        let mutable locals_by_scope = Dict[Int, List[MIRLocalID]].new();
-        let mutable root_locals = List[MIRLocalID].new();
-        let mutable hoisted = List[MIRLocalID].new();
-        for local in function.locals then {
-            if tracked_init.get(local.id.raw_value) is .Some(_) then {
-                when declared_scope_by_local.get(local.id.raw_value) in {
-                    .Some(scope) then {
-                        let mutable scoped = locals_by_scope.get(scope.raw_value)
-                            or else List[MIRLocalID].new();
-                        scoped.push(local.id);
-                        locals_by_scope.insert(scope.raw_value, scoped);
-                    },
-                    .None() then root_locals.push(local.id),
-                };
-            };
-            if local.storage is not .Parameter()
-                and local.storage is not .Capture()
-                and not mir_void_or_never(local.local_type) then {
-                hoisted.push(local.id);
-            };
-        };
-
         plans.insert(
             function.identifier.def_id.id,
-            MIRFunctionOwnershipPlan(
-                non_owning,
-                tracked_init,
-                MIRLocalLifetimePlan(
-                    root_locals,
-                    locals_by_scope,
-                    hoisted,
-                    Dict[Int, List[MIRLocalID]].new(),
-                    Dict[Int, Bool].new(),
-                ),
-                borrowed_param_slots,
-                alias_locals,
-                Dict[Int, MIRMoveBlockPos].new(),
-                Dict[Int, Bool].new(),
+            build_mir_function_ownership_plan(
+                function,
+                program.context,
+                borrowed_slots,
+                impure_function_ids,
+                observable_drop_defs,
             ),
+        );
+        collect_mir_function_lambda_plans(
+            function,
+            plans,
+            program.context,
+            borrowed_slots,
+            impure_function_ids,
+            observable_drop_defs,
+        );
+    };
+    for function in program.functions then {
+        canonicalize_mir_function_calls(
+            function,
+            plans,
+            program.context,
+            borrowed_slots,
+            impure_function_ids,
         );
     };
     return MIRProgram(
@@ -661,5 +2369,8 @@ public let canonicalize_mir_ownership(program: MIRProgram): MIRProgram = {
         program.callables_by_name,
         program.callables_by_name_count,
         plans,
+        borrowed_slots,
+        impure_function_ids,
+        observable_drop_defs,
     );
 };

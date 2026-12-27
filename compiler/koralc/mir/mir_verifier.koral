@@ -188,11 +188,32 @@ given MIRVerifier {
     ): Result[Void] = {
         when self.program.function_ownership_plans.get(function.identifier.def_id.id) in {
             .Some(plan) then {
+                let mutable tracked_ids = Set[Int].new();
+                let mutable lifetime_ids = Dict[Int, Bool].new();
+                let mutable scoped_ids = Set[Int].new();
+                let mutable block_ids = Set[Int].new();
+                for scope_statement in function.blocks then {
+                    block_ids.insert(scope_statement.id.raw_value);
+                    for statement in scope_statement.statements then {
+                        when statement in {
+                            .ScopeEnter(scope) then {
+                                scoped_ids.insert(scope.raw_value);
+                            },
+                            _ then {},
+                        };
+                    };
+                };
                 for entry in plan.non_owning_local_ids.iterator() then {
                     if not local_ids.contains(entry.first) then {
                         return self.fail(
                             function,
                             "ownership plan references unknown non-owning local",
+                        );
+                    };
+                    if not entry.second then {
+                        return self.fail(
+                            function,
+                            "ownership plan contains a false non-owning entry",
                         );
                     };
                 };
@@ -203,6 +224,19 @@ given MIRVerifier {
                             "ownership plan references unknown tracked-init local",
                         );
                     };
+                    if not entry.second then {
+                        return self.fail(
+                            function,
+                            "ownership plan contains a false tracked-init entry",
+                        );
+                    };
+                    if plan.non_owning_local_ids.get(entry.first) is .Some(_) then {
+                        return self.fail(
+                            function,
+                            "ownership plan marks a tracked-init local non-owning",
+                        );
+                    };
+                    tracked_ids.insert(entry.first);
                 };
                 for entry in plan.alias_locals.iterator() then {
                     if not local_ids.contains(entry.first) then {
@@ -210,6 +244,95 @@ given MIRVerifier {
                             function,
                             "ownership plan references unknown alias local",
                         );
+                    };
+                    if not entry.second then {
+                        return self.fail(
+                            function,
+                            "ownership plan contains a false alias entry",
+                        );
+                    };
+                    if plan.tracked_init_locals.get(entry.first) is .Some(_) then {
+                        return self.fail(
+                            function,
+                            "ownership plan keeps an alias local tracked",
+                        );
+                    };
+                    if plan.non_owning_local_ids.get(entry.first) is .None() then {
+                        return self.fail(
+                            function,
+                            "ownership plan does not classify an alias local as non-owning",
+                        );
+                    };
+                };
+                for entry in plan.slot_elision_locals.iterator() then {
+                    if not local_ids.contains(entry.first) then {
+                        return self.fail(
+                            function,
+                            "ownership plan references unknown slot-elision local",
+                        );
+                    };
+                    if not entry.second then {
+                        return self.fail(
+                            function,
+                            "ownership plan contains a false slot-elision entry",
+                        );
+                    };
+                    if plan.tracked_init_locals.get(entry.first) is .Some(_) then {
+                        return self.fail(
+                            function,
+                            "ownership plan keeps a slot-elision local tracked",
+                        );
+                    };
+                    if plan.non_owning_local_ids.get(entry.first) is .None() then {
+                        return self.fail(
+                            function,
+                            "ownership plan does not classify a slot-elision local as non-owning",
+                        );
+                    };
+                };
+                for entry in plan.address_taken_local_ids then {
+                    if not local_ids.contains(entry) then {
+                        return self.fail(
+                            function,
+                            "ownership plan references unknown address-taken local",
+                        );
+                    };
+                };
+                for entry in plan.move_designations.iterator() then {
+                    if not local_ids.contains(entry.first) then {
+                        return self.fail(
+                            function,
+                            "ownership plan references unknown move local",
+                        );
+                    };
+                    if plan.tracked_init_locals.get(entry.first) is .None()
+                        or plan.non_owning_local_ids.get(entry.first) is .Some(_) then {
+                        return self.fail(
+                            function,
+                            "ownership plan move local is not tracked and owning",
+                        );
+                    };
+                    if entry.second.block_index < 0
+                        or entry.second.block_index >= function.blocks.count() then {
+                        return self.fail(
+                            function,
+                            "ownership plan move block is out of range",
+                        );
+                    };
+                    if entry.second.statement_index < 0
+                        or entry.second.statement_index > function.blocks[
+                            entry.second.block_index
+                        ].statements.count() then {
+                        return self.fail(
+                            function,
+                            "ownership plan move statement is out of range",
+                        );
+                    };
+                };
+                let mutable parameter_local_ids = List[Int].new();
+                for local in function.locals then {
+                    if local.storage is .Parameter() then {
+                        parameter_local_ids.push(local.id.raw_value);
                     };
                 };
                 for entry in plan.borrowed_param_slots.iterator() then {
@@ -219,8 +342,44 @@ given MIRVerifier {
                             "ownership plan borrowed parameter slot out of range",
                         );
                     };
+                    if not entry.second then {
+                        return self.fail(
+                            function,
+                            "ownership plan contains a false borrowed parameter slot",
+                        );
+                    };
+                    if entry.first >= parameter_local_ids.count() then {
+                        return self.fail(
+                            function,
+                            "ownership plan borrowed slot has no parameter local",
+                        );
+                    };
+                    if plan.non_owning_local_ids.get(parameter_local_ids[entry.first]) is .None() then {
+                        return self.fail(
+                            function,
+                            "ownership plan borrowed parameter local is not non-owning",
+                        );
+                    };
+                };
+                for local_id in plan.lifetime_plan.root_locals then {
+                    if not tracked_ids.contains(local_id.raw_value) then {
+                        return self.fail(
+                            function,
+                            "lifetime root references an untracked local",
+                        );
+                    };
+                    if lifetime_ids.get(local_id.raw_value) is .Some(_) then {
+                        return self.fail(function, "lifetime plan duplicates a root local");
+                    };
+                    lifetime_ids.insert(local_id.raw_value, true);
                 };
                 for entry in plan.lifetime_plan.locals_by_scope.iterator() then {
+                    if not scoped_ids.contains(entry.first) then {
+                        return self.fail(
+                            function,
+                            "lifetime plan references an unknown scope",
+                        );
+                    };
                     for local_id in entry.second then {
                         if not local_ids.contains(local_id.raw_value) then {
                             return self.fail(
@@ -228,10 +387,74 @@ given MIRVerifier {
                                 "lifetime plan references unknown scoped local",
                             );
                         };
+                        if not tracked_ids.contains(local_id.raw_value) then {
+                            return self.fail(
+                                function,
+                                "lifetime scope references an untracked local",
+                            );
+                        };
+                        if lifetime_ids.get(local_id.raw_value) is .Some(_) then {
+                            return self.fail(function, "lifetime plan duplicates a scoped local");
+                        };
+                        lifetime_ids.insert(local_id.raw_value, true);
+                    };
+                };
+                for entry in plan.lifetime_plan.hoisted_declaration_locals.iterator() then {
+                    if not local_ids.contains(entry.raw_value) then {
+                        return self.fail(
+                            function,
+                            "lifetime plan references unknown hoisted local",
+                        );
+                    };
+                };
+                for entry in plan.lifetime_plan.block_local_declarations_by_block.iterator() then {
+                    if not block_ids.contains(entry.first) then {
+                        return self.fail(
+                            function,
+                            "lifetime plan references an unknown block",
+                        );
+                    };
+                    for local_id in entry.second then {
+                        if not local_ids.contains(local_id.raw_value) then {
+                            return self.fail(
+                                function,
+                                "lifetime plan references unknown block-local",
+                            );
+                        };
+                        if plan.lifetime_plan.block_local_declaration_locals.get(
+                            local_id.raw_value,
+                        ) is .None() then {
+                            return self.fail(
+                                function,
+                                "lifetime block-local is missing from the local index",
+                            );
+                        };
+                        if tracked_ids.contains(local_id.raw_value) then {
+                            return self.fail(
+                                function,
+                                "lifetime plan block-localizes a tracked-init local",
+                            );
+                        };
+                    };
+                };
+                for entry in plan.lifetime_plan.block_local_declaration_locals.iterator() then {
+                    if not entry.second or not local_ids.contains(entry.first) then {
+                        return self.fail(
+                            function,
+                            "lifetime block-local index references an unknown local",
+                        );
+                    };
+                };
+                for local_id in tracked_ids then {
+                    if lifetime_ids.get(local_id) is .None() then {
+                        return self.fail(
+                            function,
+                            "lifetime plan is incomplete for tracked local \(local_id)",
+                        );
                     };
                 };
             },
-            .None() then {},
+            .None() then return self.fail(function, "MIR ownership plan is missing"),
         };
         return Result[Void].Ok({});
     };
@@ -505,6 +728,26 @@ given MIRVerifier {
                         "call argument ownership count does not match argument count",
                     );
                 };
+                for slot in call.protected_borrow_slots then {
+                    if slot < 0 or slot >= call.arguments.count() then {
+                        return self.fail(
+                            function,
+                            "call protected-borrow slot is out of range",
+                        );
+                    };
+                    if call.argument_ownerships[slot] is not .Borrow() then {
+                        return self.fail(
+                            function,
+                            "call protects a slot that is not borrowed",
+                        );
+                    };
+                    if call.arguments[slot] is not .PlaceRead(...) then {
+                        return self.fail(
+                            function,
+                            "call protects a borrow that is not a place read",
+                        );
+                    };
+                };
                 if self.program.context.contains_generic_parameter(call.result_type) then {
                     return self.fail(function, "call result has unresolved generic type");
                 };
@@ -522,6 +765,21 @@ given MIRVerifier {
                         };
                     },
                     .None() then {},
+                };
+                when call.callee in {
+                    .Function(symbol) then {
+                        for pair in call.argument_ownerships.lazy().enumerate() then {
+                            if self.program.borrowed_param_slots.get(
+                                borrowed_slot_key(symbol.def_id.id, pair.first),
+                            ) is .Some(_) and pair.second is not .Borrow() then {
+                                return self.fail(
+                                    function,
+                                    "call is not canonicalized for borrowed parameter slot \(pair.first)",
+                                );
+                            };
+                        };
+                    },
+                    _ then {},
                 };
                 for argument in call.arguments then {
                     let _ = self.verify_value(function, argument, local_ids, local_types) or return;

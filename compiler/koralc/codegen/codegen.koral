@@ -18,7 +18,6 @@ using "./codegen_indexes.koral";
 using "./codegen_expressions_literals.koral";
 using "./codegen_memory.koral";
 using "./codegen_types.koral";
-using "./codegen_borrowed_self.koral";
 using "./codegen_vtable.koral";
 using "./codegen_mir.koral";
 using "./codegen_reachability.koral";
@@ -134,17 +133,6 @@ public type mutable CodeGen(
     // （自举约 9.7 万个 DefId × Dict 查询 + 字符串比较），是 codegen/MIR 的
     // 热点。预热一次、按名 O(1)，返回顺序与原升序扫描一致。
     protected mutable def_ids_by_name: Dict[String, List[UInt]],
-
-    // 借用参数约定（Swift guaranteed / ARC 成对消除）：参数不逃逸的
-    // （函数实例, 参数序号）槽位集合（borrowed_slot_key 键）。调用点对该槽
-    // 传 +0、被调方不释放该参数，每层调用省掉一对 retain/release。`self` 即
-    // 参数 0。分析与配平规则见 codegen_borrowed_self.koral。
-    protected mutable borrowed_param_slots: Dict[String, Bool],
-    // 纯读体的补集：能改写「参数/全局可达状态」的函数集合（def_id 键）。
-    // 对纯被调的借用槽，投影读可以安全 +0（调用内无人能清空持有槽）。
-    protected mutable impure_function_ids: Dict[UInt, Bool],
-    // 析构跑用户码的名义类型闭包（P5 末次使用移动的放行判据；不动点缓存）。
-    protected mutable observable_drop_defs: Dict[UInt, Bool],
 
     // ── 用户 drop 方法反查索引 ────────────────────────────────────────────
     // user_defined_drop_for_type_name 原先每次查询扫 4 遍全表（globals×2 +
@@ -271,25 +259,11 @@ given CodeGen {
             Dict[String, String].new(),
             // def_ids_by_name
             Dict[String, List[UInt]].new(),
-            // borrowed_param_slots
-            Dict[String, Bool].new(),
-            // impure_function_ids
-            Dict[UInt, Bool].new(),
-            // observable_drop_defs
-            Dict[UInt, Bool].new(),
             // user_drop_fn_by_type_name
             Dict[String, String].new(),
         );
         cg.build_def_id_indices();
         cg.build_user_drop_index();
-        // 析构可观察性闭包先算：借用槽的消费时序门要用它（borrowed 参数
-        // 约定只对析构可观察的类型钉住 owned）。
-        cg.observable_drop_defs = compute_observable_drop_defs(cg);
-        cg.borrowed_param_slots = compute_borrowed_param_slots(
-            program,
-            cg.observable_drop_defs,
-        );
-        cg.impure_function_ids = compute_impure_function_ids(program);
         return cg;
     };
 

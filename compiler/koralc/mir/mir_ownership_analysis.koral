@@ -2,8 +2,7 @@ using "koralc/identity" { ... };
 using "koralc/frontend" { ... };
 using "koralc/semantic" { ... };
 using "koralc/mono" { ... };
-using "koralc/mir" { ... };
-// codegen_borrowed_self.koral - borrowed-parameter (guaranteed) analysis
+// MIR borrowed-parameter (guaranteed) and ARC-plan analysis.
 //
 // Swift's "guaranteed self" / ARC retain-release pair elision: a method whose
 // `self` never escapes can receive its receiver handle +0 (unretained struct
@@ -18,11 +17,10 @@ using "koralc/mir" { ... };
 //
 // The convention is adopted PER (function instance, parameter) SLOT and must
 // hold at EVERY entry point (`self` is simply parameter 0):
-//   - call sites: `MIRFunctionCodeEmitter.apply_borrowed_self_receiver_convention`
-//     rewrites the self slot (argument 0) of direct calls to `Borrow()`, which
-//     `emit_direct_call_argument` already lowers as a +0 pass.
-//   - the callee: `build_mir_function_emit_plan` marks the self local
-//     non-owning, so it gets no tracked init flag and no epilogue drop.
+//   - call sites: `canonicalize_mir_ownership` rewrites each admitted direct
+//     call slot to `Borrow()` and records any protected-borrow site.
+//   - the callee: `MIRFunctionOwnershipPlan` marks the self local non-owning,
+//     so it gets no tracked init flag and no epilogue drop.
 //   - vtable wrappers: `generate_wrapper_function` must not copy the receiver
 //     for a borrowed method (belt only -- the analysis excludes vtable
 //     targets from the set, see below).
@@ -160,7 +158,7 @@ type mutable BorrowedSelfCandidateInfo(
 /// Candidate/edge key for one (function instance, parameter index) slot. The
 /// pair is the ABI unit: the borrowed convention is uniform per slot, not per
 /// function -- `f(a, b)` may borrow `a` while owning `b`.
-let borrowed_slot_key(def_id: UInt, index: Int): String = {
+public let borrowed_slot_key(def_id: UInt, index: Int): String = {
     return "\(def_id)|\(index)";
 };
 
@@ -788,7 +786,7 @@ let borrowed_self_walk_function(w: BorrowedSelfWalk, function: MIRFunction): Voi
 /// `.Ref` / `.Pointer` places. A projection read rooted at any other local
 /// cannot be rewritten during a call (no alias into its storage exists), so
 /// the borrowed convention may pass it +0 without a protective copy.
-let mir_address_taken_locals(function: MIRFunction): Set[Int] = {
+public let mir_address_taken_locals(function: MIRFunction): Set[Int] = {
     let walk = BorrowedSelfWalk(
         BorrowedSelfWalkMode.GlobalUsage(),
         0,
@@ -1756,13 +1754,13 @@ let drop_visible_walk_statement(w: DropVisibleWalk, statement: MIRStatement): Vo
     };
 };
 
-let compute_drop_body_visible_ids(codegen: CodeGen): Dict[UInt, Bool] = {
-    let atomic_ids = compute_atomic_builtin_def_ids(codegen.program);
+let compute_drop_body_visible_ids(program: MIRProgram): Dict[UInt, Bool] = {
+    let atomic_ids = compute_atomic_builtin_def_ids(program);
     let mutable visible = Dict[UInt, Bool].new();
     let mutable changed = true;
     while changed then {
         changed = false;
-        for function in codegen.program.functions then {
+        for function in program.functions then {
             let key = function.identifier.def_id.id;
             if visible.get(key) is .None() then {
                 let walk = DropVisibleWalk(false, visible, atomic_ids);
@@ -1792,17 +1790,17 @@ let compute_drop_body_visible_ids(codegen: CodeGen): Dict[UInt, Bool] = {
 /// 由下面的类型实参规则传递（`List[MyBomb]` 照旧钉死、`List[String]` 可
 /// 移动）。此前 Block[T] 的机械 Drop 无条件根污染，把整个块族判成不可移动
 /// ——w7 的两个拷贝对、以及容器值满地 copy/drop 的性能税都源于此。
-let compute_observable_drop_defs(codegen: CodeGen): Dict[UInt, Bool] = {
-    let visible_fns = compute_drop_body_visible_ids(codegen);
+let compute_observable_drop_defs(program: MIRProgram): Dict[UInt, Bool] = {
+    let visible_fns = compute_drop_body_visible_ids(program);
     let mutable tainted = Dict[UInt, Bool].new();
-    for global in codegen.program.globals then {
+    for global in program.globals then {
         when global in {
             .Given(target_type, _, _, methods, trait_def_id) then {
-                if codegen.is_std_drop_impl(trait_def_id) then {
+                if program.context.is_std_drop_impl_def_id(trait_def_id) then {
                     let mutable body_visible = true;
                     let mutable found_any = false;
                     for method in methods then {
-                        for function in codegen.program.functions then {
+                        for function in program.functions then {
                             if function.identifier.def_id.id == method.def_id.id then {
                                 found_any = true;
                                 if visible_fns.get(function.identifier.def_id.id) is .Some(_) then {
@@ -1831,7 +1829,7 @@ let compute_observable_drop_defs(codegen: CodeGen): Dict[UInt, Bool] = {
     let mutable again = true;
     while again then {
         again = false;
-        for entry in codegen.context.def_id_map.struct_fields.iterator() then {
+        for entry in program.context.def_id_map.struct_fields.iterator() then {
             let def_key = entry.first;
             if tainted.get(def_key) is .Some(_) then {
             } else {
@@ -1845,7 +1843,7 @@ let compute_observable_drop_defs(codegen: CodeGen): Dict[UInt, Bool] = {
             };
         };
         // 枚举载荷同构参与污染：载荷类型不可观察析构 → 枚举本身可移动。
-        for entry in codegen.context.def_id_map.enum_cases.iterator() then {
+        for entry in program.context.def_id_map.enum_cases.iterator() then {
             let def_key = entry.first;
             if tainted.get(def_key) is .Some(_) then {
             } else {
@@ -1866,7 +1864,7 @@ let compute_observable_drop_defs(codegen: CodeGen): Dict[UInt, Bool] = {
         // 单态化实例的泛型实参参与污染：容器把元素藏在裸缓冲后，字段走查看
         // 不见它们——`List[Element]` 实例的字段只有指针和长度，可观察性全在
         // 实参里。漏掉它就会把持有用户 `Drop` 值的容器当可移动的。
-        for entry in codegen.context.def_id_map.struct_type_arguments.iterator() then {
+        for entry in program.context.def_id_map.struct_type_arguments.iterator() then {
             let def_key = entry.first;
             if tainted.get(def_key) is .Some(_) then {
             } else {
@@ -1879,7 +1877,7 @@ let compute_observable_drop_defs(codegen: CodeGen): Dict[UInt, Bool] = {
                 };
             };
         };
-        for entry in codegen.context.def_id_map.enum_type_arguments.iterator() then {
+        for entry in program.context.def_id_map.enum_type_arguments.iterator() then {
             let def_key = entry.first;
             if tainted.get(def_key) is .Some(_) then {
             } else {
@@ -1896,8 +1894,6 @@ let compute_observable_drop_defs(codegen: CodeGen): Dict[UInt, Bool] = {
     return tainted;
 };
 /// 使用点位置：块号 + 语句号（终结子占用「语句数」这个号）。
-type MoveBlockPos(block_index: Int, statement_index: Int);
-
 /// 判 G 扫描队列项：从块内某语句号起向后扫描。
 type mutable MoveScanEntry(block_index: Int, start_statement: Int);
 
@@ -1911,7 +1907,7 @@ type mutable MoveUseTable(
     mutable flags: Dict[Int, UInt],
     local_slot_count: Int,
     block_statement_offsets: List[Int],
-    mutable copy_sites: Dict[Int, List[MoveBlockPos]],
+    mutable copy_sites: Dict[Int, List[MIRMoveBlockPos]],
     mutable consumed_elsewhere: Dict[Int, Bool],
     tracked_move_local_ids: Set[Int],
     mutable alias_candidates: Dict[Int, Int],
@@ -1923,9 +1919,7 @@ type mutable MoveUseTable(
     // fresh worklist and visited set for every copy site.
     mutable last_use_work: List[MoveScanEntry],
     mutable last_use_visited: Set[Int],
-    // 代码生成期间只读共享 `CodeGen.borrowed_param_slots`；复制整个全局表的
-    // 成本会按函数线性放大。发射期会用同一所有权分类把实参改写成
-    // `.Borrow()`，因此走查必须读取这一份稳定原表。
+    // The canonical MIR call pass and move analysis share this stable table.
     borrowed_slots: Dict[String, Bool],
     // 借用投影风险：+0 读（借用实参/借用接收者/借用 PlaceRead）、取址
     //（`Ref`/`Pointer`）都可能把指向对象内部的裸引用送出去并活得比 +1 长
@@ -1974,9 +1968,9 @@ private let move_table_note_copy_read(
     let key = local_id.raw_value;
     let mutable sites = when table.copy_sites.get(key) in {
         .Some(existing) then existing,
-        .None() then List[MoveBlockPos].new(),
+        .None() then List[MIRMoveBlockPos].new(),
     };
-    sites.push(MoveBlockPos(table.block_index, table.statement_index));
+    sites.push(MIRMoveBlockPos(table.block_index, table.statement_index));
     table.copy_sites.insert(key, sites);
 };
 
@@ -2284,10 +2278,10 @@ private let move_walk_value(value: MIRValue, table: MoveUseTable): Void = {
 
 /// 构建整函数的值读/定义位置表 + CFG 后继表。
 let build_move_use_table(
-    codegen: CodeGen,
     function: MIRFunction,
     local_by_id: Dict[Int, MIRLocal],
     tracked_move_local_ids: Set[Int],
+    borrowed_slots: Dict[String, Bool],
 ): MoveUseTable = {
     let mutable local_slot_count = 0;
     for local in function.locals then {
@@ -2307,7 +2301,7 @@ let build_move_use_table(
         Dict[Int, UInt].new(),
         local_slot_count,
         block_statement_offsets,
-        Dict[Int, List[MoveBlockPos]].new(),
+        Dict[Int, List[MIRMoveBlockPos]].new(),
         Dict[Int, Bool].new(),
         tracked_move_local_ids,
         Dict[Int, Int].new(),
@@ -2317,7 +2311,7 @@ let build_move_use_table(
         block_statements,
         List[MoveScanEntry].new(),
         Set[Int].new(),
-        codegen.borrowed_param_slots,
+        borrowed_slots,
         Dict[Int, Bool].new(),
         0,
         0,
@@ -2484,7 +2478,7 @@ private let move_flags_at(
 private let move_site_is_last_use(
     table: MoveUseTable,
     local_key: Int,
-    site: MoveBlockPos,
+    site: MIRMoveBlockPos,
 ): Bool = {
     let own_bits = move_flags_at(table, local_key, site.block_index, site.statement_index);
     if (own_bits & UInt(8)) != UInt(0) then {
@@ -2558,13 +2552,13 @@ private let move_site_is_last_use(
 /// 判据：拥有 init flag（非持有/借用参数/捕获都不是）、非 MIR 消费点、
 /// 析构不可观察（用户 `Drop` 的析构时序是契约，绝不移动）。
 let compute_move_designations(
-    codegen: CodeGen,
+    observable_drop_defs: Dict[UInt, Bool],
     function: MIRFunction,
     table: MoveUseTable,
     tracked_init_locals: Dict[Int, Bool],
     non_owning_local_ids: Dict[Int, Bool],
-): Dict[Int, MoveBlockPos] = {
-    let mutable designations = Dict[Int, MoveBlockPos].new();
+): Dict[Int, MIRMoveBlockPos] = {
+    let mutable designations = Dict[Int, MIRMoveBlockPos].new();
     for local in function.locals then {
         let key = local.id.raw_value;
         if local.storage is .Capture() then {
@@ -2573,7 +2567,7 @@ let compute_move_designations(
                 and non_owning_local_ids.get(key) is .None()
                 and table.consumed_elsewhere.get(key) is .None()
                 and table.projection_risks.get(key) is .None()
-                and not move_type_drop_observable(codegen.observable_drop_defs, local.local_type) then {
+                and not move_type_drop_observable(observable_drop_defs, local.local_type) then {
                 when table.copy_sites.get(key) in {
                     .Some(sites) then {
                         // 倒序找第一个过判 G 的复制读——它就是语义上的末次使用。
@@ -2602,7 +2596,7 @@ private let alias_source_is_sound(
     table: MoveUseTable,
     non_owning_local_ids: Dict[Int, Bool],
     tracked_init_locals: Dict[Int, Bool],
-    designations: Dict[Int, MoveBlockPos],
+    designations: Dict[Int, MIRMoveBlockPos],
     def_counts: Dict[Int, Int],
     disqualified: Dict[Int, Bool],
     source_key: Int,
@@ -2632,15 +2626,12 @@ private let alias_source_is_sound(
 /// `Drop` 语句、`Exchange` 槽位换出、`return` 转发（tracked 局部的返回即消费）。
 /// 源的重定义会走写协议释放旧值——恰是别名所指的对象——故源同样要求单定义。
 let compute_alias_locals(
-    codegen: CodeGen,
     function: MIRFunction,
     table: MoveUseTable,
     tracked_init_locals: Dict[Int, Bool],
     non_owning_local_ids: Dict[Int, Bool],
-    designations: Dict[Int, MoveBlockPos],
+    designations: Dict[Int, MIRMoveBlockPos],
 ): Dict[Int, Bool] = {
-    let _ = codegen;
-
     let mutable aliases = Dict[Int, Bool].new();
     for local in function.locals then {
         let key = local.id.raw_value;
@@ -2901,8 +2892,9 @@ private let slot_elision_slot_pointer_local(place: MIRPlace): Option[Int] = {
 };
 
 let compute_slot_load_elisions(
-    codegen: CodeGen,
     function: MIRFunction,
+    borrowed_slots: Dict[String, Bool],
+    impure_function_ids: Dict[UInt, Bool],
 ): Dict[Int, Bool] = {
     let mutable result = Dict[Int, Bool].new();
     // ── Pass 1: 定义与使用台账 ────────────────────────────────────────────
@@ -3063,12 +3055,12 @@ let compute_slot_load_elisions(
                     continue;
                 };
                 // 闸 4：借用槽 + 纯被调；trait 调用不进台账（上方只记直接调用）。
-                if codegen.borrowed_param_slots.get(
+                if borrowed_slots.get(
                     borrowed_slot_key(use.callee_def_id, use.arg_index),
                 ) is .None() then {
                     continue;
                 };
-                if codegen.impure_function_ids.get(
+                if impure_function_ids.get(
                     use.callee_def_id,
                 ) is .Some(_) then {
                     continue;

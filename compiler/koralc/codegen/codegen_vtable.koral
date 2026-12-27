@@ -215,7 +215,7 @@ given CodeGen {
         // 方法体跑借用约定时不释放——直入槽位就没人放了。wrapper 代管。
         let mutable extra_index = 1;
         while self.context.get_function_param_type(actual_method_def_id, extra_index) is .Some(_) then {
-            if self.borrowed_param_slots.get(
+            if self.program.borrowed_param_slots.get(
                 borrowed_slot_key(actual_method_def_id.id, extra_index),
             ) is .Some(_) then {
                 return true;
@@ -1100,14 +1100,14 @@ given CodeGen {
             .StructureType(_) or .EnumType(_) then true,
             _ then false,
         };
-        // Borrowed-self safety net (see codegen_borrowed_self.koral): a
+        // Borrowed-self ABI wiring from the canonical MIR plan: a
         // borrowed method does not release its `self`, so the wrapper must
         // hand it the raw handle and let the trailing `__koral_release_value`
         // -- the counterpart of the trait call site's retain -- balance the
         // count. The analysis already keeps vtable targets on the owned
         // convention; this keeps the pairing correct even if a name-fallback
         // resolution ever reaches a borrowed method.
-        if self.borrowed_param_slots.get(
+        if self.program.borrowed_param_slots.get(
             borrowed_slot_key(actual_method_symbol.def_id.id, 0),
         ) is .Some(_) then {
             has_copy = false;
@@ -1126,7 +1126,7 @@ given CodeGen {
         let mutable call_args = List[String].new();
         call_args.push("self_val");
         // 按槽释放网（2026-11-14）：vtable 槽的实参是 ownership-first 转移
-        // （callee 侧释放恰好一份 +1，见 codegen_borrowed_self.koral）。方法
+        // （callee 侧释放恰好一份 +1，见 MIR ownership plan）。方法
         // 体跑借用约定的实参槽不释放，wrapper 代管——把收到的 +1 在调用后
         // 放掉（append_drop_statement 按类型自带配平语义：借用引用是空操
         // 作、受管值/句柄放一份）。ref 拷出适配给借用体改走裸解引用转发：
@@ -1137,7 +1137,7 @@ given CodeGen {
         for extra in extra_param_names then {
             let actual_call_arg = when extra_param_types.get(extra_index) in {
                 .Some(wrapper_param_type) then {
-                    let body_borrowed = self.borrowed_param_slots.get(
+                    let body_borrowed = self.program.borrowed_param_slots.get(
                         borrowed_slot_key(actual_method_def_id.id, extra_index + 1),
                     ) is .Some(_);
                     let mutable actual_param_type = self.context.get_function_param_type(
