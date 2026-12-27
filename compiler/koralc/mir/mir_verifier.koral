@@ -58,6 +58,11 @@ given MIRVerifier {
                 "MIR verification failed in trait vtable: empty trait name",
             );
         };
+        if not vtable.trait_def_id.is_valid() then {
+            return Result[Void].Error(
+                "MIR verification failed in trait vtable: invalid trait DefId",
+            );
+        };
         if self.program.context.contains_generic_parameter(vtable.concrete_type) then {
             return Result[Void].Error(
                 "MIR verification failed in trait vtable \(vtable.trait_name): unresolved concrete type",
@@ -75,6 +80,11 @@ given MIRVerifier {
             if method.name.is_empty() then {
                 return Result[Void].Error(
                     "MIR verification failed in trait vtable \(vtable.trait_name): empty method name",
+                );
+            };
+            if not method.trait_method_def_id.is_valid() then {
+                return Result[Void].Error(
+                    "MIR verification failed in trait vtable \(vtable.trait_name).\(method.name): invalid method DefId",
                 );
             };
             if seen_methods.contains(method.name) then {
@@ -165,6 +175,117 @@ given MIRVerifier {
                 local_ids,
                 local_types,
             ) or return;
+        };
+        let _ = self.verify_scope_lock_balance(function) or return;
+        let _ = self.verify_ownership_plan(function, local_ids) or return;
+        return Result[Void].Ok({});
+    };
+
+    private verify_ownership_plan(
+        self,
+        function: MIRFunction,
+        local_ids: Set[Int],
+    ): Result[Void] = {
+        when self.program.function_ownership_plans.get(function.identifier.def_id.id) in {
+            .Some(plan) then {
+                for entry in plan.non_owning_local_ids.iterator() then {
+                    if not local_ids.contains(entry.first) then {
+                        return self.fail(
+                            function,
+                            "ownership plan references unknown non-owning local",
+                        );
+                    };
+                };
+                for entry in plan.tracked_init_locals.iterator() then {
+                    if not local_ids.contains(entry.first) then {
+                        return self.fail(
+                            function,
+                            "ownership plan references unknown tracked-init local",
+                        );
+                    };
+                };
+                for entry in plan.alias_locals.iterator() then {
+                    if not local_ids.contains(entry.first) then {
+                        return self.fail(
+                            function,
+                            "ownership plan references unknown alias local",
+                        );
+                    };
+                };
+                for entry in plan.borrowed_param_slots.iterator() then {
+                    if entry.first < 0 or entry.first >= function.params.count() then {
+                        return self.fail(
+                            function,
+                            "ownership plan borrowed parameter slot out of range",
+                        );
+                    };
+                };
+                for entry in plan.lifetime_plan.locals_by_scope.iterator() then {
+                    for local_id in entry.second then {
+                        if not local_ids.contains(local_id.raw_value) then {
+                            return self.fail(
+                                function,
+                                "lifetime plan references unknown scoped local",
+                            );
+                        };
+                    };
+                };
+            },
+            .None() then {},
+        };
+        return Result[Void].Ok({});
+    };
+
+    private verify_scope_lock_balance(
+        self,
+        function: MIRFunction,
+    ): Result[Void] = {
+        let mutable scope_enters = Set[String].new();
+        let mutable lock_enters = Set[String].new();
+        for block in function.blocks then {
+            for statement in block.statements then {
+                when statement in {
+                    .ScopeEnter(scope) then {
+                        let key = "scope|\(scope.raw_value)";
+                        if scope_enters.contains(key) then {
+                            return self.fail(
+                                function,
+                                "duplicate scope enter for \(key)",
+                            );
+                        };
+                        scope_enters.insert(key);
+                    },
+                    .ScopeExit(scope) then {
+                        let key = "scope|\(scope.raw_value)";
+                        if not scope_enters.contains(key) then {
+                            return self.fail(
+                                function,
+                                "scope exit without enter for \(key)",
+                            );
+                        };
+                    },
+                    .Lock(lock) then {
+                        let key = when lock in {
+                            .ObjectLock(handle) then "lock|object|\(handle.raw_value)",
+                            .GlobalLock(def_id) then "lock|global|\(def_id.id)",
+                        };
+                        lock_enters.insert(key);
+                    },
+                    .Unlock(lock) then {
+                        let key = when lock in {
+                            .ObjectLock(handle) then "lock|object|\(handle.raw_value)",
+                            .GlobalLock(def_id) then "lock|global|\(def_id.id)",
+                        };
+                        if not lock_enters.contains(key) then {
+                            return self.fail(
+                                function,
+                                "unlock without lock for \(key)",
+                            );
+                        };
+                    },
+                    _ then {},
+                };
+            };
         };
         return Result[Void].Ok({});
     };
@@ -284,7 +405,8 @@ given MIRVerifier {
     ): Result[Void] = {
         return when place in {
             .Local(local_id) then self.verify_local_id(function, local_id, local_ids),
-            .Global(_) then Result[Void].Ok({}),
+            .Global(def_id) then if def_id.is_valid() then Result[Void].Ok({})
+            else self.fail(function, "global place has invalid DefId"),
             .Field(base, field) then {
                 let _ = self.verify_place(function, base, local_ids, local_types) or return;
                 if self.program.context.contains_generic_parameter(field.symbol_type) then {
@@ -411,6 +533,12 @@ given MIRVerifier {
                     aggregate.aggregate_type,
                 ) then {
                     return self.fail(function, "aggregate has unresolved generic type");
+                };
+                if aggregate.field_ownerships.count() != aggregate.fields.count() then {
+                    return self.fail(
+                        function,
+                        "aggregate field ownership count does not match field count",
+                    );
                 };
                 for field in aggregate.fields then {
                     let _ = self.verify_value(function, field, local_ids, local_types) or return;
@@ -690,6 +818,9 @@ given MIRVerifier {
         if conversion.trait_name.is_empty() then {
             return self.fail(function, "trait object conversion has empty trait name");
         };
+        if not conversion.trait_def_id.is_valid() then {
+            return self.fail(function, "trait object conversion has invalid trait DefId");
+        };
         if self.program.context.contains_generic_parameter(conversion.result_type) then {
             return self.fail(
                 function,
@@ -771,6 +902,9 @@ given MIRVerifier {
     ): Result[Void] = {
         if call.trait_name.is_empty() then {
             return self.fail(function, "trait method call has empty trait name");
+        };
+        if not call.trait_def_id.is_valid() then {
+            return self.fail(function, "trait method call has invalid trait DefId");
         };
         if call.method_name.is_empty() then {
             return self.fail(function, "trait method call has empty method name");

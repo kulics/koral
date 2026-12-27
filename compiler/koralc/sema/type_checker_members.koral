@@ -638,9 +638,14 @@ given TypeChecker {
         };
         when default_literal_shape_of(default_expr) in {
             .Some(shape) then {
+                let record = DefaultLiteralRecord(shape, typed);
                 self.storage.typed_default_literals.insert(
                     expr_span(default_expr),
-                    DefaultLiteralRecord(shape, typed),
+                    record,
+                );
+                self.context().set_typed_default_value(
+                    expr_span(default_expr),
+                    record,
                 );
             },
             .None() then {},
@@ -706,6 +711,25 @@ given TypeChecker {
     /// check_expr_scoped_ref 的入口与两处内联实参分派器共用此闸。
     typed_default_reuse(self, expr: Expr, expected: Option[Type]): Option[TypedExpr] = {
         when self.storage.typed_default_literals.get(expr_span(expr)) in {
+            .Some(rec) then {
+                let shape_matches = when default_literal_shape_of(expr) in {
+                    .Some(shape) then shape == rec.shape,
+                    .None() then false,
+                };
+                let type_matches = when expected in {
+                    .Some(et) then rec.typed.expr_type == et or self.expr_type_coerces_to_default(
+                        rec.typed.expr_type,
+                        et,
+                    ),
+                    .None() then true,
+                };
+                if shape_matches and type_matches then {
+                    return Option[TypedExpr].Some(rec.typed);
+                };
+            },
+            .None() then {},
+        };
+        when self.context().get_typed_default_value(expr_span(expr)) in {
             .Some(rec) then {
                 let shape_matches = when default_literal_shape_of(expr) in {
                     .Some(shape) then shape == rec.shape,

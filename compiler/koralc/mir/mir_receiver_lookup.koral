@@ -6,6 +6,19 @@ using "koralc/mono" { ... };
 // and receiver match keys.
 
 given MIRFunctionBuilder {
+    concrete_callable_entries_named(
+        self,
+        name: String,
+    ): List[Pair[DefId, ConcreteCallableInfo]] = {
+        let mutable entries = List[Pair[DefId, ConcreteCallableInfo]].new();
+        for entry in self.program.concrete_callables_by_def_id.iterator() then {
+            if entry.second.logical_name == name then {
+                entries.push(entry);
+            };
+        };
+        entries.sort_by((entry) => entry.first.id);
+        return entries;
+    };
     pattern_binding_type(self, symbol: Symbol, subject_type: Type): Type = {
         if self.contains_generic_parameter(symbol.symbol_type) and not self.contains_generic_parameter(
             subject_type,
@@ -798,7 +811,7 @@ given MIRFunctionBuilder {
                 when dispatch_info.conformance_trait_def_id in {
                     .Some(trait_def_id) then {
                         let mutable matched = List[DefId].new();
-                        for entry in self.program.callables_named(method_name) then {
+                        for entry in self.concrete_callable_entries_named(method_name) then {
                             let def_id = entry.first;
                             let info = entry.second;
                             let same_trait_owner = when info.trait_conformance_def_id in {
@@ -851,7 +864,7 @@ given MIRFunctionBuilder {
             .None() then {},
         };
 
-        for entry in self.program.callables_named(method_name) then {
+        for entry in self.concrete_callable_entries_named(method_name) then {
             let def_id = entry.first;
             let info = entry.second;
             when info.owner_type in {
@@ -907,7 +920,7 @@ given MIRFunctionBuilder {
             .None() then {
                 let mutable inferred_trait_def_id = def_id_invalid();
                 let mutable trait_ambiguous = false;
-                for entry in self.program.callables_named(method_name) then {
+                for entry in self.concrete_callable_entries_named(method_name) then {
                     let def_id = entry.first;
                     let info = entry.second;
                     when self.context.get_function_type(def_id) in {
@@ -981,7 +994,7 @@ given MIRFunctionBuilder {
         };
         let mutable direct_matched = List[DefId].new();
         let mutable trait_receiver_matched = List[DefId].new();
-        for entry in self.program.callables_named(method_name) then {
+        for entry in self.concrete_callable_entries_named(method_name) then {
             let def_id = entry.first;
             let info = entry.second;
             // The trait filter shapes the TRAIT-RECEIVER bucket only. A direct

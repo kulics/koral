@@ -109,12 +109,6 @@ public type mutable CodeGen(
 
     // 跨 emitter 复用的 owner-sensitive callable 名缓存
     protected mutable current_owner_callable_c_name_cache: Dict[String, String],
-    // exact owner -> logical name -> (global traversal ordinal, emitted name)
-    // The ordinal preserves the old global scan's last-match-wins behavior.
-    protected mutable fallback_method_names_by_exact_owner: Dict[MethodOwner, Dict[String, Pair[Int, String]]],
-    // Keep base-owner matches separate: an exact `ref Foo` entry is not a
-    // base-owner match for `mutref (ref Foo)`.
-    protected mutable fallback_method_names_by_base_owner: Dict[MethodOwner, Dict[String, Pair[Int, String]]],
 
     // ── DefId 反查索引 ────────────────────────────────────────────────────
     // codegen 里多处需要「给定 DefId 找回 globals 里的声明」。原先每次调用都全量
@@ -257,10 +251,6 @@ given CodeGen {
             Set[UInt].new(),
             // current_owner_callable_c_name_cache
             Dict[String, String].new(),
-            // fallback_method_names_by_exact_owner
-            Dict[MethodOwner, Dict[String, Pair[Int, String]]].new(),
-            // fallback_method_names_by_base_owner
-            Dict[MethodOwner, Dict[String, Pair[Int, String]]].new(),
             // foreign_function_def_ids
             Set[UInt].new(),
             // foreign_global_var_def_ids
@@ -1650,151 +1640,6 @@ given CodeGen {
         };
     };
 
-    index_fallback_method_name(
-        self,
-        exact_index: Dict[MethodOwner, Dict[String, Pair[Int, String]]],
-        base_index: Dict[MethodOwner, Dict[String, Pair[Int, String]]],
-        owner_type: Type,
-        method_name: String,
-        ordinal: Int,
-    ): Void = {
-        let concrete = self.concretize_codegen_type(owner_type);
-        let exact_key = self.receiver_owner(concrete);
-        let base_key = self.owner_base_lookup_key(concrete);
-        let entry = Pair[Int, String](ordinal, method_name);
-
-        let mutable exact_bucket = exact_index.get(exact_key) or else Dict[String, Pair[Int, String]].new(
-        );
-        exact_bucket.insert(method_name, entry);
-        exact_index.insert(exact_key, exact_bucket);
-
-        let mutable base_bucket = base_index.get(base_key) or else Dict[String, Pair[Int, String]].new(
-        );
-        base_bucket.insert(method_name, entry);
-        base_index.insert(base_key, base_bucket);
-    };
-
-    indexed_fallback_method_name(
-        self,
-        owner_type: Type,
-        method_name: String,
-    ): Option[Pair[Int, String]] = {
-        let concrete = self.concretize_codegen_type(owner_type);
-        let exact_key = self.receiver_owner(concrete);
-        let base_key = self.owner_base_lookup_key(concrete);
-        let mutable selected = Option[Pair[Int, String]].None();
-
-        when self.fallback_method_names_by_exact_owner.get(exact_key) in {
-            .Some(bucket) then when bucket.get(method_name) in {
-                .Some(entry) then {
-                    selected = Option[Pair[Int, String]].Some(entry);
-                },
-                .None() then {},
-            },
-            .None() then {},
-        };
-        when self.fallback_method_names_by_base_owner.get(base_key) in {
-            .Some(bucket) then when bucket.get(method_name) in {
-                .Some(entry) then {
-                    when selected in {
-                        .Some(existing) then {
-                            if entry.first > existing.first then {
-                                selected = Option[Pair[Int, String]].Some(entry);
-                            };
-                        },
-                        .None() then {
-                            selected = Option[Pair[Int, String]].Some(entry);
-                        },
-                    };
-                },
-                .None() then {},
-            },
-            .None() then {},
-        };
-        return selected;
-    };
-
-    fallback_current_owner_method_c_name(self, symbol: Symbol): Option[String] = {
-        if not self.symbol_is_function_like(symbol) then {
-            return Option[String].None();
-        };
-        if not self.should_use_current_owner_resolution(symbol) then {
-            return Option[String].None();
-        };
-        return when self.current_function_owner_type in {
-            .Some(owner_type) then {
-                let method_name = self.context.symbol_name(symbol);
-                let helper_method_name_opt = self.extract_helper_method_name_from_symbol(
-                    method_name,
-                );
-                when helper_method_name_opt in {
-                    .Some(helper_method_name) then {
-                        let owner_c_name = self.emitted_type_c_name_fallback(owner_type);
-                        return Option[String].Some(
-                            self.compose_method_c_name(owner_c_name, helper_method_name),
-                        );
-                    },
-                    .None() then {},
-                };
-                for entry in self.program.callables_named(method_name) then {
-                    let candidate_owner = entry.second.owner_type or else {
-                        continue;
-                    };
-                    if self.owner_types_match(candidate_owner, owner_type) then {
-                        when self.context.get_cname(entry.first) in {
-                            .Some(candidate_c_name) then {
-                                return Option[String].Some(candidate_c_name);
-                            },
-                            .None() then {},
-                        };
-                        let owner_c_name = self.emitted_type_c_name_fallback(owner_type);
-                        return Option[String].Some(
-                            self.compose_method_c_name(
-                                owner_c_name,
-                                entry.second.logical_name,
-                            ),
-                        );
-                    };
-                };
-                let mutable selected_match = self.indexed_fallback_method_name(
-                    owner_type,
-                    method_name,
-                );
-                when helper_method_name_opt in {
-                    .Some(helper_method_name) then {
-                        let helper_match = self.indexed_fallback_method_name(
-                            owner_type,
-                            helper_method_name,
-                        );
-                        when helper_match in {
-                            .Some(helper_entry) then {
-                                when selected_match in {
-                                    .Some(selected_entry) then {
-                                        if helper_entry.first > selected_entry.first then {
-                                            selected_match = helper_match;
-                                        };
-                                    },
-                                    .None() then {
-                                        selected_match = helper_match;
-                                    },
-                                };
-                            },
-                            .None() then {},
-                        };
-                    },
-                    .None() then {},
-                };
-                let selected = selected_match or return;
-                let selected_method_name = selected.second;
-                let owner_c_name = self.emitted_type_c_name_fallback(owner_type);
-                Option[String].Some(
-                    self.compose_method_c_name(owner_c_name, selected_method_name),
-                )
-            },
-            .None() then Option[String].None(),
-        };
-    };
-
     compute_callable_c_name_uncached(self, symbol: Symbol): String = {
         let is_top_level_main = symbol.kind is .Function() and self.context.symbol_name(
             symbol,
@@ -1851,12 +1696,6 @@ given CodeGen {
                         when self.current_owner_method_symbol(symbol) in {
                             .Some(resolved_symbol) then {
                                 return self.callable_c_name(resolved_symbol);
-                            },
-                            .None() then {},
-                        };
-                        when self.fallback_current_owner_method_c_name(symbol) in {
-                            .Some(name) then {
-                                return name;
                             },
                             .None() then {},
                         };
@@ -1955,11 +1794,6 @@ given CodeGen {
         let mutable enum_cases = Dict[UInt, List[TypedEnumCase]].new();
         let mutable foreign_fns = Set[UInt].new();
         let mutable foreign_vars = Set[UInt].new();
-        let mutable fallback_exact_methods = Dict[MethodOwner, Dict[String, Pair[Int, String]]].new(
-        );
-        let mutable fallback_base_methods = Dict[MethodOwner, Dict[String, Pair[Int, String]]].new(
-        );
-        let mutable fallback_ordinal = 0;
 
         for global in self.program.globals then {
             when global in {
@@ -1985,34 +1819,12 @@ given CodeGen {
                 },
                 .Given(target_type, _, _, methods, _) then {
                     for method in methods then {
-                        let logical_name = self.callable_logical_name(method.def_id);
-                        self.index_fallback_method_name(
-                            fallback_exact_methods,
-                            fallback_base_methods,
-                            target_type,
-                            logical_name,
-                            fallback_ordinal,
-                        );
-                        fallback_ordinal += 1;
+                        let _ = method;
+                        let _ = target_type;
                     };
                 },
                 .Function(identifier, _, _, _) then {
-                    when self.method_owner_type(identifier.def_id) in {
-                        .Some(candidate_owner) then {
-                            let logical_name = self.callable_logical_name(
-                                identifier.def_id,
-                            );
-                            self.index_fallback_method_name(
-                                fallback_exact_methods,
-                                fallback_base_methods,
-                                candidate_owner,
-                                logical_name,
-                                fallback_ordinal,
-                            );
-                            fallback_ordinal += 1;
-                        },
-                        .None() then {},
-                    };
+                    let _ = identifier;
                 },
                 _ then {},
             };
@@ -2023,8 +1835,6 @@ given CodeGen {
         self.foreign_type_def_ids = foreign_types;
         self.struct_fields_by_def_id = struct_fields;
         self.enum_cases_by_def_id = enum_cases;
-        self.fallback_method_names_by_exact_owner = fallback_exact_methods;
-        self.fallback_method_names_by_base_owner = fallback_base_methods;
     };
 
     /// 与 `foreign_type_symbol_matches_def_id` 同口径：符号自身 id，
@@ -2130,12 +1940,9 @@ given CodeGen {
         let resolved_name = if self.should_use_current_owner_resolution(symbol) then {
             when self.current_owner_method_symbol(symbol) in {
                 .Some(resolved_symbol) then self.callable_c_name(resolved_symbol),
-                .None() then when self.fallback_current_owner_method_c_name(symbol) in {
-                    .Some(name) then name,
-                    .None() then self.callable_c_name_cache.get(symbol.def_id.id) or else self.compute_callable_c_name_uncached(
-                        symbol,
-                    ),
-                },
+                .None() then self.callable_c_name_cache.get(symbol.def_id.id) or else self.compute_callable_c_name_uncached(
+                    symbol,
+                ),
             }
         } else self.callable_c_name_cache.get(symbol.def_id.id) or else self.compute_callable_c_name_uncached(
             symbol,
@@ -2671,12 +2478,6 @@ given CodeGen {
                 when self.current_owner_method_symbol(symbol) in {
                     .Some(resolved_symbol) then {
                         return self.callable_c_name(resolved_symbol);
-                    },
-                    .None() then {},
-                };
-                when self.fallback_current_owner_method_c_name(symbol) in {
-                    .Some(name) then {
-                        return name;
                     },
                     .None() then {},
                 };

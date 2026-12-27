@@ -25,6 +25,9 @@ public type mutable CompilerContext(
     protected mutable concrete_given_member_bodies: Dict[UInt, TypedExpr],
     protected mutable concrete_given_member_sources: Dict[UInt, ConcreteExprSource],
     protected mutable method_param_specs: Dict[MethodOwner, Dict[String, List[FunctionParamSpec]]],
+    // 由定义域完成一次定型的默认值。`SourceSpan` 可唯一定位原始 Expr，
+    // Mono/MIR 不再在调用域重新解析名称，只复用此处的 TypedExpr。
+    protected mutable typed_default_values: Dict[SourceSpan, DefaultLiteralRecord],
 
     // 布局键缓存：MIR 降级/单态化按接收者与签名反复比较布局键（profile 里
     // layout_key 链占自举 emit 的一到两成），同一类型的答案是稳定字符串。
@@ -68,6 +71,7 @@ given CompilerContext {
             Dict[UInt, TypedExpr].new(),
             Dict[UInt, ConcreteExprSource].new(),
             Dict[MethodOwner, Dict[String, List[FunctionParamSpec]]].new(),
+            Dict[SourceSpan, DefaultLiteralRecord].new(),
             Dict[Type, String].new(),
             Dict[Type, Bool].new(),
             Dict[UInt, List[DefId]].new(),
@@ -79,6 +83,21 @@ given CompilerContext {
         );
     };
 
+    public set_typed_default_value(
+        self,
+        span: SourceSpan,
+        record: DefaultLiteralRecord,
+    ): Void = {
+        self.typed_default_values.insert(span, record);
+    };
+
+    public get_typed_default_value(
+        self,
+        span: SourceSpan,
+    ): Option[DefaultLiteralRecord] = {
+        return self.typed_default_values.get(span);
+    };
+
     public from_def_id_map(map: DefIdMap): CompilerContext = {
         return CompilerContext(
             map,
@@ -88,6 +107,7 @@ given CompilerContext {
             Dict[UInt, TypedExpr].new(),
             Dict[UInt, ConcreteExprSource].new(),
             Dict[MethodOwner, Dict[String, List[FunctionParamSpec]]].new(),
+            Dict[SourceSpan, DefaultLiteralRecord].new(),
             Dict[Type, String].new(),
             Dict[Type, Bool].new(),
             Dict[UInt, List[DefId]].new(),
@@ -749,6 +769,10 @@ given CompilerContext {
         let result = if self.requires_managed_nominal_layout_type(t) then NominalLayoutKind.Managed(
         ) else NominalLayoutKind.Value();
         return result;
+    };
+
+    public lookup_concrete_layout_def_id(self, t: Type): Option[DefId] = {
+        return self.lookup_generic_layout_def_id(t);
     };
 
     private requires_managed_nominal_layout_type(self, t: Type): Bool = {

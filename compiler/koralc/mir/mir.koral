@@ -13,6 +13,7 @@ using "./mir_lowering_values.koral";
 using "./mir_capture_helpers.koral";
 using "./mir_lowerer.koral";
 using "./mir_verifier.koral";
+using "./mir_ownership_pass.koral";
 
 // Pure value wrappers — Swift MIRBlockID / MIRLocalID / MIRScopeID are plain
 // `struct { let rawValue: Int }`. Declaring them `type mutable` made every ID a
@@ -42,6 +43,7 @@ public type mutable MIRProgram(
     // 主表只增不减（替换不改名字），计数变化即重建，迭代序与全表扫描一致。
     protected mutable callables_by_name: Dict[String, List[Pair[DefId, ConcreteCallableInfo]]],
     protected mutable callables_by_name_count: Int,
+    protected mutable function_ownership_plans: Dict[UInt, MIRFunctionOwnershipPlan],
 );
 
 /// The DefId index over `traits`. Built alongside the spelling table so the two
@@ -168,6 +170,51 @@ public let mir_result_borrows_arguments(t: Type): Bool = {
         .PointerType(_) or .MutablePointerType(_) or .BorrowedReferenceType(_) or .MutableBorrowedReferenceType(_) then true,
         _ then false,
     };
+};
+
+public type MIRMoveBlockPos(
+    protected block_index: Int,
+    protected statement_index: Int,
+);
+
+public type MIRLocalLifetimePlan(
+    protected root_locals: List[MIRLocalID],
+    protected locals_by_scope: Dict[Int, List[MIRLocalID]],
+    protected hoisted_declaration_locals: List[MIRLocalID],
+    protected block_local_declarations_by_block: Dict[Int, List[MIRLocalID]],
+    protected block_local_declaration_locals: Dict[Int, Bool],
+);
+
+public type MIRFunctionOwnershipPlan(
+    protected non_owning_local_ids: Dict[Int, Bool],
+    protected tracked_init_locals: Dict[Int, Bool],
+    protected lifetime_plan: MIRLocalLifetimePlan,
+    protected borrowed_param_slots: Dict[Int, Bool],
+    protected alias_locals: Dict[Int, Bool],
+    protected move_designations: Dict[Int, MIRMoveBlockPos],
+    protected slot_elision_locals: Dict[Int, Bool],
+);
+
+public let empty_mir_local_lifetime_plan(): MIRLocalLifetimePlan = {
+    return MIRLocalLifetimePlan(
+        List[MIRLocalID].new(),
+        Dict[Int, List[MIRLocalID]].new(),
+        List[MIRLocalID].new(),
+        Dict[Int, List[MIRLocalID]].new(),
+        Dict[Int, Bool].new(),
+    );
+};
+
+public let empty_mir_ownership_plan(): MIRFunctionOwnershipPlan = {
+    return MIRFunctionOwnershipPlan(
+        Dict[Int, Bool].new(),
+        Dict[Int, Bool].new(),
+        empty_mir_local_lifetime_plan(),
+        Dict[Int, Bool].new(),
+        Dict[Int, Bool].new(),
+        Dict[Int, MIRMoveBlockPos].new(),
+        Dict[Int, Bool].new(),
+    );
 };
 
 public type MIRFunction(

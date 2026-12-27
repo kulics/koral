@@ -1,0 +1,665 @@
+using "koralc/identity" { ... };
+using "koralc/frontend" { ... };
+using "koralc/semantic" { ... };
+using "koralc/mono" { ... };
+
+private let mir_void_or_never(t: Type): Bool = {
+    return t is .VoidType() or t is .NeverType();
+};
+
+private let mir_borrowed_type(t: Type): Bool = {
+    return when t in {
+        .ReferenceType(_) or .MutableReferenceType(_) or
+        .BorrowedReferenceType(_) or .MutableBorrowedReferenceType(_) or
+        .WeakReferenceType(_) or .MutableWeakReferenceType(_) then true,
+        _ then false,
+    };
+};
+
+private let mir_nominal_needs_drop(context: CompilerContext, t: Type, def_id: DefId): Bool = {
+    if context.is_foreign_struct(def_id) then {
+        return false;
+    };
+    if context.nominal_layout_kind_for_type(t) is .Managed() then {
+        return true;
+    };
+    let mutable result = false;
+    when context.get_struct_fields(def_id) in {
+        .Some(fields) then {
+            for field in fields then {
+                if mir_type_needs_drop(context, field.field_type) then {
+                    result = true;
+                };
+            };
+        },
+        .None() then {},
+    };
+    when context.get_enum_cases(def_id) in {
+        .Some(cases) then {
+            for case_info in cases then {
+                for param in case_info.params then {
+                    if mir_type_needs_drop(context, param.param_type) then {
+                        result = true;
+                    };
+                };
+            };
+        },
+        .None() then {},
+    };
+    return result;
+};
+
+private let mir_type_needs_drop(context: CompilerContext, t: Type): Bool = {
+    return when t in {
+        .OpaqueType(def_id) then {
+            when context.lookup_type(def_id) in {
+                .Some(mapped) then when mapped in {
+                    .TraitObject(...) then true,
+                    _ then mir_type_needs_drop(context, mapped),
+                },
+                .None() then false,
+            }
+        },
+        .StructureType(def_id) or .EnumType(def_id) then mir_nominal_needs_drop(
+            context,
+            t,
+            def_id,
+        ),
+        .GenericStruct(_, _) or .GenericEnum(_, _) then {
+            if context.nominal_layout_kind_for_type(t) is .Managed() then {
+                true
+            } else {
+                when context.lookup_concrete_layout_def_id(t) in {
+                    .Some(def_id) then mir_nominal_needs_drop(context, t, def_id),
+                    .None() then true,
+                }
+            }
+        },
+        .BorrowedReferenceType(_) or .MutableBorrowedReferenceType(_) or
+        .PointerType(_) or .MutablePointerType(_) then false,
+        .ReferenceType(_) or .MutableReferenceType(_) or
+        .WeakReferenceType(_) or .MutableWeakReferenceType(_) or
+        .FunctionType(...) or .ForeignFunctionType(...) or
+        .TraitObject(...) or .TypeVar(_) then true,
+        _ then false,
+    };
+};
+
+private let mir_place_root_local(place: MIRPlace): Option[MIRLocalID] = {
+    return when place in {
+        .Local(local_id) then Option[MIRLocalID].Some(local_id),
+        .Field(base, _) or .EnumPayload(base, _, _, _, _) then mir_place_root_local(
+            base,
+        ),
+        .Deref(base, _) or .PointerElement(base, _) then {
+            when base in {
+                .PlaceRead(place, _) then mir_place_root_local(place),
+                _ then Option[MIRLocalID].None(),
+            }
+        },
+        .Global(_) then Option[MIRLocalID].None(),
+    };
+};
+
+private let mir_value_root_locals(value: MIRValue, out: Dict[Int, Bool]): Void = {
+    when value in {
+        .PlaceRead(place, _) then {
+            when mir_place_root_local(place) in {
+                .Some(local_id) then out.insert(local_id.raw_value, true),
+                .None() then {},
+            };
+        },
+        .Ref(place, _, _) or .Pointer(place) then {
+            when mir_place_root_local(place) in {
+                .Some(local_id) then out.insert(local_id.raw_value, true),
+                .None() then {},
+            };
+        },
+        .Call(call) then {
+            for argument in call.arguments then {
+                mir_value_root_locals(argument, out);
+            };
+        },
+        .Aggregate(aggregate) then {
+            for field in aggregate.fields then {
+                mir_value_root_locals(field, out);
+            };
+        },
+        .EnumCase(construction) then {
+            for argument in construction.arguments then {
+                mir_value_root_locals(argument, out);
+            };
+        },
+        .EnumTag(tag) then mir_value_root_locals(tag.subject, out),
+        .TraitObjectConversion(conversion) then mir_value_root_locals(
+            conversion.inner,
+            out,
+        ),
+        .TraitMethodCall(call) then {
+            mir_value_root_locals(call.receiver, out);
+            for argument in call.arguments then {
+                mir_value_root_locals(argument, out);
+            };
+        },
+        .Lambda(lambda) then {
+            for source in lambda.capture_sources then {
+                when mir_place_root_local(source) in {
+                    .Some(local_id) then out.insert(local_id.raw_value, true),
+                    .None() then {},
+                };
+            };
+        },
+        _ then {},
+    };
+};
+
+private let mir_count_assignment_defs(
+    function: MIRFunction,
+    def_counts: Dict[Int, Int],
+): Void = {
+    for block in function.blocks then {
+        for statement in block.statements then {
+            when statement in {
+                .Assign(place, _) then {
+                    when place in {
+                        .Local(local_id) then def_counts.insert(
+                            local_id.raw_value,
+                            (def_counts.get(local_id.raw_value) or else 0) + 1,
+                        ),
+                        _ then {},
+                    };
+                },
+                _ then {},
+            };
+        };
+    };
+};
+
+private let mir_alias_disqualified(
+    function: MIRFunction,
+    local_id: MIRLocalID,
+): Bool = {
+    for block in function.blocks then {
+        for statement in block.statements then {
+            when statement in {
+                .Drop(place) then {
+                    if mir_place_root_local(place) is .Some(root)
+                        and root.raw_value == local_id.raw_value then {
+                        return true;
+                    };
+                },
+                .Exchange(place, old_target, _) then {
+                    if old_target.raw_value == local_id.raw_value then {
+                        return true;
+                    };
+                    if mir_place_root_local(place) is .Some(root)
+                        and root.raw_value == local_id.raw_value then {
+                        return true;
+                    };
+                },
+                .Assign(place, value) then {
+                    if mir_place_root_local(place) is .Some(root)
+                        and root.raw_value == local_id.raw_value
+                        and value is not .PlaceRead(_, _) then {
+                        return true;
+                    };
+                },
+                _ then {},
+            };
+        };
+    };
+    return false;
+};
+
+private let mir_collect_call_borrowed_slots(
+    value: MIRValue,
+    out: Dict[String, Bool],
+): Void = {
+    when value in {
+        .Call(call) then {
+            when call.callee in {
+                .Function(symbol) then {
+                    let mutable index = 0;
+                    for ownership in call.argument_ownerships then {
+                        if ownership is .Borrow() then {
+                            out.insert(
+                                "\(symbol.def_id.id)|\(index)",
+                                true,
+                            );
+                        };
+                        index += 1;
+                    };
+                },
+                _ then {},
+            };
+            for argument in call.arguments then {
+                mir_collect_call_borrowed_slots(argument, out);
+            };
+        },
+        .Aggregate(aggregate) then {
+            for field in aggregate.fields then {
+                mir_collect_call_borrowed_slots(field, out);
+            };
+        },
+        .EnumCase(construction) then {
+            for argument in construction.arguments then {
+                mir_collect_call_borrowed_slots(argument, out);
+            };
+        },
+        .EnumTag(tag) then mir_collect_call_borrowed_slots(tag.subject, out),
+        .TraitObjectConversion(conversion) then mir_collect_call_borrowed_slots(
+            conversion.inner,
+            out,
+        ),
+        .TraitMethodCall(call) then {
+            mir_collect_call_borrowed_slots(call.receiver, out);
+            for argument in call.arguments then {
+                mir_collect_call_borrowed_slots(argument, out);
+            };
+        },
+        .Lambda(lambda) then {
+            for block in lambda.function.blocks then {
+                for statement in block.statements then {
+                    when statement in {
+                        .Assign(_, nested) or .AtomicStore(_, nested) or
+                        .Retain(nested) or .Release(nested) or .Evaluate(nested) then mir_collect_call_borrowed_slots(
+                            nested,
+                            out,
+                        ),
+                        .Exchange(_, _, nested) then mir_collect_call_borrowed_slots(
+                            nested,
+                            out,
+                        ),
+                        _ then {},
+                    };
+                };
+            };
+        },
+        _ then {},
+    };
+};
+
+private let build_mir_function_ownership_plan(
+    function: MIRFunction,
+    context: CompilerContext,
+    borrowed_slots: Dict[String, Bool],
+): MIRFunctionOwnershipPlan = {
+    let mutable non_owning = Dict[Int, Bool].new();
+    let mutable tracked_init = Dict[Int, Bool].new();
+    let mutable borrowed_param_slots = Dict[Int, Bool].new();
+    let mutable alias_locals = Dict[Int, Bool].new();
+
+    let mutable param_index = 0;
+    for local in function.locals then {
+        if local.storage is .Parameter() then {
+        let slot_key = "\(function.identifier.def_id.id)|\(param_index)";
+        if mir_borrowed_type(local.local_type)
+            or borrowed_slots.get(slot_key) is .Some(_) then {
+                non_owning.insert(local.id.raw_value, true);
+                borrowed_param_slots.insert(param_index, true);
+            };
+            param_index += 1;
+        };
+    };
+
+    let mutable def_counts = Dict[Int, Int].new();
+    mir_count_assignment_defs(function, def_counts);
+    for block in function.blocks then {
+        for statement in block.statements then {
+            when statement in {
+                .Assign(place, value) then {
+                    when place in {
+                        .Local(local_id) then {
+                            let borrowed_value = when value in {
+                                .Ref(_, _, allocation) then allocation is .StackBorrow(),
+                                .PlaceRead(_, ownership) then ownership is .Borrow(),
+                                _ then false,
+                            };
+                            let def_once = (def_counts.get(local_id.raw_value) or else 0) == 1;
+                            if borrowed_value
+                                and def_once
+                                and not mir_alias_disqualified(function, local_id) then {
+                                let mutable source_is_nonowning = false;
+                                when value in {
+                                    .PlaceRead(source_place, _) then {
+                                        when mir_place_root_local(source_place) in {
+                                            .Some(source_id) then {
+                                                if non_owning.get(source_id.raw_value) is .Some(_) then {
+                                                    source_is_nonowning = true;
+                                                };
+                                            },
+                                            .None() then {},
+                                        };
+                                    },
+                                    .Ref(place, _, _) then {
+                                        when mir_place_root_local(place) in {
+                                            .Some(source_id) then {
+                                                if non_owning.get(source_id.raw_value) is .Some(_) then {
+                                                    source_is_nonowning = true;
+                                                };
+                                            },
+                                            .None() then {},
+                                        };
+                                    },
+                                    _ then {},
+                                };
+                                if source_is_nonowning then {
+                                    non_owning.insert(local_id.raw_value, true);
+                                    alias_locals.insert(local_id.raw_value, true);
+                                };
+                            };
+                        },
+                        _ then {},
+                    };
+                },
+                _ then {},
+            };
+        };
+    };
+
+    for local in function.locals then {
+        if non_owning.get(local.id.raw_value) is .None()
+            and mir_type_needs_drop(context, local.local_type)
+            and local.storage is not .Capture() then {
+            tracked_init.insert(local.id.raw_value, true);
+        };
+    };
+
+    let mutable active_scopes = List[MIRScopeID].new();
+    let mutable declared_scope_by_local = Dict[Int, MIRScopeID].new();
+    for block in function.blocks then {
+        for statement in block.statements then {
+            when statement in {
+                .ScopeEnter(scope) then active_scopes.push(scope),
+                .ScopeExit(scope) then {
+                    let mutable i = active_scopes.count();
+                    while i > 0 then {
+                        i -= 1;
+                        if active_scopes[i].raw_value == scope.raw_value then {
+                            active_scopes.remove_at(i);
+                            break;
+                        };
+                    };
+                },
+                .Declare(local_id) then {
+                    if not active_scopes.is_empty() then {
+                        declared_scope_by_local.insert(
+                            local_id.raw_value,
+                            active_scopes[active_scopes.count() - 1],
+                        );
+                    };
+                },
+                _ then {},
+            };
+        };
+    };
+
+    let mutable locals_by_scope = Dict[Int, List[MIRLocalID]].new();
+    let mutable root_locals = List[MIRLocalID].new();
+    let mutable hoisted = List[MIRLocalID].new();
+    for local in function.locals then {
+        if tracked_init.get(local.id.raw_value) is .Some(_) then {
+            root_locals.push(local.id);
+        };
+        if local.storage is not .Parameter()
+            and local.storage is not .Capture()
+            and not mir_void_or_never(local.local_type) then {
+            hoisted.push(local.id);
+        };
+    };
+
+    return MIRFunctionOwnershipPlan(
+        non_owning,
+        tracked_init,
+        MIRLocalLifetimePlan(
+            root_locals,
+            locals_by_scope,
+            hoisted,
+            Dict[Int, List[MIRLocalID]].new(),
+            Dict[Int, Bool].new(),
+        ),
+        borrowed_param_slots,
+        alias_locals,
+        Dict[Int, MIRMoveBlockPos].new(),
+        Dict[Int, Bool].new(),
+    );
+};
+
+private let collect_mir_lambda_plans(
+    value: MIRValue,
+    plans: Dict[UInt, MIRFunctionOwnershipPlan],
+    context: CompilerContext,
+    borrowed_slots: Dict[String, Bool],
+): Void = {
+    when value in {
+        .Lambda(lambda) then {
+            plans.insert(
+                lambda.function.identifier.def_id.id,
+                build_mir_function_ownership_plan(
+                    lambda.function,
+                    context,
+                    borrowed_slots,
+                ),
+            );
+        },
+        .Call(call) then {
+            for argument in call.arguments then {
+            collect_mir_lambda_plans(argument, plans, context, borrowed_slots);
+            };
+        },
+        .Aggregate(aggregate) then {
+            for field in aggregate.fields then {
+                collect_mir_lambda_plans(field, plans, context, borrowed_slots);
+            };
+        },
+        .EnumCase(construction) then {
+            for argument in construction.arguments then {
+                collect_mir_lambda_plans(argument, plans, context, borrowed_slots);
+            };
+        },
+        .EnumTag(tag) then collect_mir_lambda_plans(tag.subject, plans, context, borrowed_slots),
+        .TraitObjectConversion(conversion) then collect_mir_lambda_plans(
+            conversion.inner,
+            plans,
+            context,
+            borrowed_slots,
+        ),
+        .TraitMethodCall(call) then {
+            collect_mir_lambda_plans(call.receiver, plans, context, borrowed_slots);
+            for argument in call.arguments then {
+                collect_mir_lambda_plans(argument, plans, context, borrowed_slots);
+            };
+        },
+        _ then {},
+    };
+};
+
+/// Build the MIRProgram-level canonical ownership plan index.
+public let canonicalize_mir_ownership(program: MIRProgram): MIRProgram = {
+    let mutable plans = Dict[UInt, MIRFunctionOwnershipPlan].new();
+    let mutable borrowed_slots = Dict[String, Bool].new();
+    for function in program.functions then {
+        for block in function.blocks then {
+            for statement in block.statements then {
+                let mutable values = List[MIRValue].new();
+                when statement in {
+                    .Assign(_, value) or .AtomicStore(_, value) or
+                    .Retain(value) or .Release(value) or .Evaluate(value) then values.push(
+                        value,
+                    ),
+                    .Exchange(_, _, value) then values.push(value),
+                    _ then {},
+                };
+                for value in values then {
+                    mir_collect_call_borrowed_slots(value, borrowed_slots);
+                };
+            };
+        };
+    };
+    for function in program.functions then {
+        let mutable non_owning = Dict[Int, Bool].new();
+        let mutable tracked_init = Dict[Int, Bool].new();
+        let mutable borrowed_param_slots = Dict[Int, Bool].new();
+        let mutable alias_locals = Dict[Int, Bool].new();
+
+        let mutable param_index = 0;
+        for local in function.locals then {
+            if local.storage is .Parameter() then {
+                let slot_key = "\(function.identifier.def_id.id)|\(param_index)";
+                if mir_borrowed_type(local.local_type)
+                    or borrowed_slots.get(slot_key) is .Some(_) then {
+                    non_owning.insert(local.id.raw_value, true);
+                    borrowed_param_slots.insert(param_index, true);
+                };
+                param_index += 1;
+            };
+        };
+
+        let mutable def_counts = Dict[Int, Int].new();
+        mir_count_assignment_defs(function, def_counts);
+        for block in function.blocks then {
+            for statement in block.statements then {
+                when statement in {
+                    .Assign(place, value) then {
+                        when place in {
+                            .Local(local_id) then {
+                                let borrowed_value = when value in {
+                                    .Ref(_, _, allocation) then allocation is .StackBorrow(),
+                                    .PlaceRead(_, ownership) then ownership is .Borrow(),
+                                    _ then false,
+                                };
+                                let def_once = (def_counts.get(local_id.raw_value) or else 0) == 1;
+                                if borrowed_value
+                                    and def_once
+                                    and not mir_alias_disqualified(function, local_id) then {
+                                    let mutable source_is_nonowning = false;
+                                    when value in {
+                                        .PlaceRead(source_place, _) then {
+                                            when mir_place_root_local(source_place) in {
+                                                .Some(source_id) then {
+                                                    if non_owning.get(source_id.raw_value) is .Some(_) then {
+                                                        source_is_nonowning = true;
+                                                    };
+                                                },
+                                                .None() then {},
+                                            };
+                                        },
+                                        .Ref(place, _, _) then {
+                                            when mir_place_root_local(place) in {
+                                                .Some(source_id) then {
+                                                    if non_owning.get(source_id.raw_value) is .Some(_) then {
+                                                        source_is_nonowning = true;
+                                                    };
+                                                },
+                                                .None() then {},
+                                            };
+                                        },
+                                        _ then {},
+                                    };
+                                    if source_is_nonowning then {
+                                        non_owning.insert(local_id.raw_value, true);
+                                        alias_locals.insert(local_id.raw_value, true);
+                                    };
+                                };
+                            },
+                            _ then {},
+                        };
+                    },
+                    _ then {},
+                };
+            };
+        };
+
+        for local in function.locals then {
+            if non_owning.get(local.id.raw_value) is .None()
+                and type_needs_drop(local.local_type)
+                and local.storage is not .Capture() then {
+                tracked_init.insert(local.id.raw_value, true);
+            };
+        };
+
+        let mutable active_scopes = List[MIRScopeID].new();
+        let mutable declared_scope_by_local = Dict[Int, MIRScopeID].new();
+        for block in function.blocks then {
+            for statement in block.statements then {
+                when statement in {
+                    .ScopeEnter(scope) then active_scopes.push(scope),
+                    .ScopeExit(scope) then {
+                        let mutable i = active_scopes.count();
+                        while i > 0 then {
+                            i -= 1;
+                            if active_scopes[i].raw_value == scope.raw_value then {
+                                active_scopes.remove_at(i);
+                                break;
+                            };
+                        };
+                    },
+                    .Declare(local_id) then {
+                        if not active_scopes.is_empty() then {
+                            declared_scope_by_local.insert(
+                                local_id.raw_value,
+                                active_scopes[active_scopes.count() - 1],
+                            );
+                        };
+                    },
+                    _ then {},
+                };
+            };
+        };
+
+        let mutable locals_by_scope = Dict[Int, List[MIRLocalID]].new();
+        let mutable root_locals = List[MIRLocalID].new();
+        let mutable hoisted = List[MIRLocalID].new();
+        for local in function.locals then {
+            if tracked_init.get(local.id.raw_value) is .Some(_) then {
+                when declared_scope_by_local.get(local.id.raw_value) in {
+                    .Some(scope) then {
+                        let mutable scoped = locals_by_scope.get(scope.raw_value)
+                            or else List[MIRLocalID].new();
+                        scoped.push(local.id);
+                        locals_by_scope.insert(scope.raw_value, scoped);
+                    },
+                    .None() then root_locals.push(local.id),
+                };
+            };
+            if local.storage is not .Parameter()
+                and local.storage is not .Capture()
+                and not mir_void_or_never(local.local_type) then {
+                hoisted.push(local.id);
+            };
+        };
+
+        plans.insert(
+            function.identifier.def_id.id,
+            MIRFunctionOwnershipPlan(
+                non_owning,
+                tracked_init,
+                MIRLocalLifetimePlan(
+                    root_locals,
+                    locals_by_scope,
+                    hoisted,
+                    Dict[Int, List[MIRLocalID]].new(),
+                    Dict[Int, Bool].new(),
+                ),
+                borrowed_param_slots,
+                alias_locals,
+                Dict[Int, MIRMoveBlockPos].new(),
+                Dict[Int, Bool].new(),
+            ),
+        );
+    };
+    return MIRProgram(
+        program.globals,
+        program.functions,
+        program.context,
+        program.static_method_lookup,
+        program.traits,
+        program.traits_by_def_id,
+        program.receiver_method_dispatch,
+        program.concrete_callables_by_def_id,
+        program.conformance_witnesses,
+        program.callables_by_name,
+        program.callables_by_name_count,
+        plans,
+    );
+};

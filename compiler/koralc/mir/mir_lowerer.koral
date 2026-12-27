@@ -39,8 +39,6 @@ private let empty_monomorphized_program(): MonomorphizedProgram = {
         Dict[MethodLookupKey, ConcreteMethodEntry].new(),
         Dict[MethodInstanceKey, DefId].new(),
         Dict[UInt, List[Pair[DefId, Type]]].new(),
-        Dict[String, List[Pair[DefId, ConcreteCallableInfo]]].new(),
-        0,
     );
 };
 
@@ -64,8 +62,6 @@ private let make_builder_program_view(
         Dict[MethodLookupKey, ConcreteMethodEntry].new(),
         Dict[MethodInstanceKey, DefId].new(),
         Dict[UInt, List[Pair[DefId, Type]]].new(),
-        Dict[String, List[Pair[DefId, ConcreteCallableInfo]]].new(),
-        0,
     );
 };
 
@@ -162,9 +158,11 @@ public let lower_monomorphized_program_releasing_source(
         prepared.metadata_program.conformance_witnesses,
         Dict[String, List[Pair[DefId, ConcreteCallableInfo]]].new(),
         0,
+        Dict[UInt, MIRFunctionOwnershipPlan].new(),
     );
+    let canonical = canonicalize_mir_ownership(lowered);
     trace_mir_progress("[mir-work] skipping ref promotion");
-    return LoweredMIRProgram(lowered, lowerer.diagnostics);
+    return LoweredMIRProgram(canonical, lowerer.diagnostics);
 };
 
 given MIRLowerer {
@@ -495,27 +493,9 @@ given MIRLowerer {
             self.program.conformance_witnesses,
             Dict[String, List[Pair[DefId, ConcreteCallableInfo]]].new(),
             0,
+            Dict[UInt, MIRFunctionOwnershipPlan].new(),
         );
         return program;
-    };
-
-    public lower_next_work_item(self): Option[MIRFunction] = {
-        self.prepare_streaming_nodes();
-
-        while true then {
-            when self.pending_work_items.pop() in {
-                .Some(item) then {
-                    return Option[MIRFunction].Some(self.lower_work_item(item));
-                },
-                .None() then {},
-            };
-
-            let node_ref = self.program.global_nodes.pop() or else {
-                return Option[MIRFunction].None();
-            };
-            self.enqueue_node_work_items(node_ref);
-        };
-        return Option[MIRFunction].None();
     };
 
     prepare_streaming_nodes(self): Void = {
@@ -920,34 +900,6 @@ given MIRLowerer {
             },
             _ then {},
         };
-    };
-
-    public lower(self): MIRProgram = {
-        let program = self.metadata_program();
-        let mutable functions = List[MIRFunction].new();
-        while true then {
-            when self.lower_next_work_item() in {
-                .Some(function) then functions.push(function),
-                .None() then {
-                    break;
-                },
-            };
-        };
-        let lowered = MIRProgram(
-            program.globals,
-            functions,
-            program.context,
-            program.static_method_lookup,
-            program.traits,
-            trait_decl_index(program.traits),
-            program.receiver_method_dispatch,
-            program.concrete_callables_by_def_id,
-            program.conformance_witnesses,
-            Dict[String, List[Pair[DefId, ConcreteCallableInfo]]].new(),
-            0,
-        );
-        trace_mir_progress("[mir-work] skipping ref promotion");
-        return lowered;
     };
 
     public lower_work_item(self, item: MIRFunctionWorkItem): MIRFunction = {
