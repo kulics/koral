@@ -2204,11 +2204,25 @@ given CodeGen {
             .Some(managed) then return managed,
             .None() then {},
         };
-        let managed = when t in {
+        let concrete = self.concretize_codegen_type(t);
+        let mutable managed = when concrete in {
             .StructureType(_) or .EnumType(_) or .GenericStruct(...) or .GenericEnum(...) then self.context.nominal_layout_kind_for_type(
-                t,
+                concrete,
             ) is .Managed(),
             _ then false,
+        };
+        if not managed then {
+            when concrete in {
+                .StructureType(_) or .EnumType(_) or .GenericStruct(...) or .GenericEnum(...) then {
+                    when self.find_type_def_id_by_layout_or_template(concrete) in {
+                        .Some(def_id) then {
+                            managed = self.context.nominal_layout_kind(def_id) is .Managed();
+                        },
+                        .None() then {},
+                    };
+                },
+                _ then {},
+            };
         };
         self.managed_nominal_layout_cache.insert(t, managed);
         return managed;
