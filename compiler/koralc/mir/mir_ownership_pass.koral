@@ -690,64 +690,6 @@ private let mir_value_root_locals(value: MIRValue, out: Dict[Int, Bool]): Void =
     };
 };
 
-private let mir_count_assignment_defs(
-    function: MIRFunction,
-    def_counts: Dict[Int, Int],
-): Void = {
-    for block in function.blocks then {
-        for statement in block.statements then {
-            when statement in {
-                .Assign(place, _) then {
-                    when place in {
-                        .Local(local_id) then def_counts.insert(
-                            local_id.raw_value,
-                            (def_counts.get(local_id.raw_value) or else 0) + 1,
-                        ),
-                        _ then {},
-                    };
-                },
-                _ then {},
-            };
-        };
-    };
-};
-
-private let mir_alias_disqualified(
-    function: MIRFunction,
-    local_id: MIRLocalID,
-): Bool = {
-    for block in function.blocks then {
-        for statement in block.statements then {
-            when statement in {
-                .Drop(place) then {
-                    if mir_place_root_local(place) is .Some(root)
-                        and root.raw_value == local_id.raw_value then {
-                        return true;
-                    };
-                },
-                .Exchange(place, old_target, _) then {
-                    if old_target.raw_value == local_id.raw_value then {
-                        return true;
-                    };
-                    if mir_place_root_local(place) is .Some(root)
-                        and root.raw_value == local_id.raw_value then {
-                        return true;
-                    };
-                },
-                .Assign(place, value) then {
-                    if mir_place_root_local(place) is .Some(root)
-                        and root.raw_value == local_id.raw_value
-                        and value is not .PlaceRead(_, _) then {
-                        return true;
-                    };
-                },
-                _ then {},
-            };
-        };
-    };
-    return false;
-};
-
 private let mir_collect_call_borrowed_slots(
     value: MIRValue,
     out: Dict[String, Bool],
@@ -1495,6 +1437,12 @@ private let mir_compute_move_alias_slot_plan(
         let _ = effective_tracked_init.remove(entry.first);
         effective_non_owning.insert(entry.first, true);
     };
+    let mutable effective_move_designations = Dict[Int, MIRMoveBlockPos].new();
+    for entry in move_designations.iterator() then {
+        if effective_non_owning.get(entry.first) is .None() then {
+            effective_move_designations.insert(entry.first, entry.second);
+        };
+    };
 
     let lifetime = build_mir_lifetime_plan(function, effective_tracked_init);
     return MIRFunctionOwnershipPlan(
@@ -1503,7 +1451,7 @@ private let mir_compute_move_alias_slot_plan(
         lifetime,
         borrowed_slots_to_param_slots(function, borrowed_slots),
         alias_locals,
-        move_designations,
+        effective_move_designations,
         slot_elision_locals,
         mir_address_taken_locals(function),
     );
@@ -1535,16 +1483,21 @@ private let build_mir_function_ownership_plan(
         };
     };
 
-    let mutable def_counts = Dict[Int, Int].new();
-    mir_count_assignment_defs(function, def_counts);
+    let mutable saw_assignment_by_local = Dict[Int, Bool].new();
+    let mutable all_non_owning_by_local = Dict[Int, Bool].new();
     for block in function.blocks then {
         for statement in block.statements then {
             when statement in {
                 .Assign(place, value) then {
                     when place in {
                         .Local(local_id) then {
+                            let key = local_id.raw_value;
+                            saw_assignment_by_local.insert(key, true);
                             let target_is_borrowed_type = when local_by_id.get(local_id.raw_value) in {
-                                .Some(local) then mir_borrowed_type(local.local_type),
+                                .Some(local) then when local.local_type.indirection_info() in {
+                                    .Some(info) then info.family is .ManagedReference() or info.family is .WeakReference(),
+                                    .None() then false,
+                                },
                                 .None() then false,
                             };
                             let borrowed_value = when value in {
@@ -1553,44 +1506,24 @@ private let build_mir_function_ownership_plan(
                                     and target_is_borrowed_type,
                                 _ then false,
                             };
-                            let def_once = (def_counts.get(local_id.raw_value) or else 0) == 1;
-                            if borrowed_value
-                                and def_once
-                                and not mir_alias_disqualified(function, local_id) then {
-                                let mutable source_is_nonowning = false;
-                                when value in {
-                                    .PlaceRead(source_place, _) then {
-                                        when mir_place_root_local(source_place) in {
-                                            .Some(source_id) then {
-                                                if non_owning.get(source_id.raw_value) is .Some(_) then {
-                                                    source_is_nonowning = true;
-                                                };
-                                            },
-                                            .None() then {},
-                                        };
-                                    },
-                                    .Ref(place, _, _) then {
-                                        when mir_place_root_local(place) in {
-                                            .Some(source_id) then {
-                                                if non_owning.get(source_id.raw_value) is .Some(_) then {
-                                                    source_is_nonowning = true;
-                                                };
-                                            },
-                                            .None() then {},
-                                        };
-                                    },
-                                    _ then {},
-                                };
-                                if source_is_nonowning then {
-                                    non_owning.insert(local_id.raw_value, true);
-                                };
-                            };
+                            let already_non_owning = all_non_owning_by_local.get(key) or else true;
+                            all_non_owning_by_local.insert(
+                                key,
+                                already_non_owning and borrowed_value,
+                            );
                         },
                         _ then {},
                     };
                 },
                 _ then {},
             };
+        };
+    };
+
+    for local in function.locals then {
+        if (saw_assignment_by_local.get(local.id.raw_value) or else false)
+            and (all_non_owning_by_local.get(local.id.raw_value) or else false) then {
+            non_owning.insert(local.id.raw_value, true);
         };
     };
 
