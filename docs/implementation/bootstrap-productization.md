@@ -112,15 +112,21 @@ koral-<version>-<os>-<arch>/
 4. stage1 emit stage2，compile stage2；
 5. stage2 emit stage3，比较生成 C/H/modules；
 6. dangling-call scan 为零；
-7. stage2/3 行为、sample、stdlib、runtime pins 和 compatibility-diff 全绿；
+7. stage2/3 fixed point、fixed-point compiler 的完整语义 suite、sample、stdlib 和 runtime pins 全绿；
 8. 只有全部通过后才允许 archive/publish。
 
 trust boundary：
 
 - harness 永远由 stage0 编译；
 - harness 不由被测 stage1/current 编译；
-- stage0 的能力和语义通过 test suite、兼容对拍、runtime probes 和固定点共同取证；
-- 不用固定点替代行为 oracle。
+- stage0 的角色只覆盖 bootstrap、runner trust boundary 与恢复能力；
+- 语言语义由固定点 current compiler 的 `EXPECT` suite 取证，旧 stage0 不作为行为 oracle；
+- compatibility-diff 只保留为发布/迁移时的手工诊断。
+
+这与主要自举语言的共同结构一致：Rust、Swift 和 Go 都用已发布工具链构建下一代
+编译器，随后在新阶段运行该版本自己的行为/编译器测试与自举 reproducibility 检查。
+旧工具链负责“能启动下一阶段”，不是当前语言语义的权威副本；兼容性变化通过
+新的 EXPECT、测试套件和发布说明接受，而不是要求两个阶段永远逐字一致。
 
 release gate：
 
@@ -135,7 +141,7 @@ release gate：
 
 - `stage0`：pin 过的 native 起点；
 - `current`：当前实现；
-- `compat-diff`：stage0 与 current 的兼容对拍；
+- `compat-diff`：stage0 与 current 的可选迁移诊断，不是 release gate；
 - `custom`：显式编译器二进制。
 
 兼容别名只保留一个发布周期：

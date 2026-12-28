@@ -9,7 +9,7 @@ At repository root:
 - `compiler/` — **the primary compiler implementation** (`koralc`), written in Koral and self-hosting.
   This is what you develop.
 - `bootstrap/` — the **frozen legacy** pinned native stage0 (`koralc`): the current
-  bootstrap stage0, reference oracle, and recovery path. Not a development target — see
+  bootstrap stage0 and recovery path. Not a language-semantics oracle or development target — see
   "Compiler roles" below. Its removal is tracked, but not complete.
 - `std/` — standard library sources and runtime C files
 - `tests/` — shared integration cases (`compiler-cases/`) and the shared Koral test runner (`compiler-runner/`)
@@ -35,26 +35,25 @@ There are two compiler implementations and they are not equal.
 
 - **`compiler/` is the implementation under development.** Every functional change lands here first.
   It is written in Koral and self-hosts; it builds to `bin/compiler/koralc`.
-- **`bootstrap/` is frozen.** During the bridge release it is kept as three things at once:
-  1. the **reference oracle** — the differential gate compiles every case under both compilers and
-     requires them to agree, so one-sided drift is caught even when both suites are green;
-  2. the **build stage0** — it is what builds `bin/compiler` (and the test runner) from source;
-  3. a **backup** — if the self-hosting chain breaks, this is the compiler that still works.
+- **the pinned stage0 is frozen.** It has two responsibilities:
+  1. the **build stage0** — it builds `bin/compiler` (and the test runner) from source;
+  2. a **recovery/bootstrap input** — if the self-hosting chain breaks, this compiler is still
+     able to rebuild the last pinned source-compatible tree.
 
-Do not delete it from the current tree yet. A self-host fixed point already proves that `compiler/`
-is stable under its own output, but the repo still lacks a published, checksummed Koral stage0 and
-the stronger oracle duties have not all moved elsewhere. Deleting the pinned native stage0 before
-those gates are in place would trade the strongest cross-check for a fixed point that only proves
-the compiler is *stable under its own output*, not that it is *right*.
+Do not delete the pinned stage0 yet. It remains the trust root for bootstrapping, and the
+self-host fixed point proves reproducibility of the current implementation. Correctness of language
+behavior is instead asserted by the hand-written `EXPECT` compiler cases run by the fixed-point
+compiler; old stage0 behavior is not promoted into an oracle for a newer language contract.
 
 The end state is different: a pinned previous Koral release becomes stage0, native stage0 stops being a build
 dependency, and `bootstrap/` is archived and removed after the oracle migration has passed
 the release gates. The exact sequence, industry comparison, and deletion checklist live in
 [`bootstrap-productization.md`](bootstrap-productization.md).
 
-**Why the oracle is shaped this way** (operational contract: [`../../tests/README.md`](../../tests/README.md)):
+`compat-diff` remains available for focused migration diagnostics (operational contract:
+[`../../tests/README.md`](../../tests/README.md)), but it is not a repository gate:
 
-- The two compilers must agree **in order of how damning the disagreement is**: accept/reject, then
+- When explicitly requested, the two compilers are compared in this order: accept/reject, then
   exact stdout and exit code, then verbatim diagnostic text. Layer 2 is *exact* rather than a
   subsequence match because two compilers can both satisfy "output contains X then Y" and still
   print entirely different things in between.
@@ -62,10 +61,8 @@ the release gates. The exact sequence, industry comparison, and deletion checkli
   symbol names under different numbering rules, so a textual diff of the generated C would be pure
   noise. Behaviour is the contract; the C text is not.
 
-**When you may touch `bootstrap/`:** only to keep the oracle honest — for example when the
-primary implementation deliberately changes language behaviour and the frozen reference must follow
-so the two can keep being compared. Ordinary language work does **not** go there. A change to
-`bootstrap/` is exceptional and should be reviewed as such.
+**When you may touch the stage0 pin:** only for an independently published bridge release. Do not
+modify the frozen reference to follow a language change merely to make an old/new diff green.
 
 > **Naming note.** The test runner's CLI predates these directory names and keeps them: the
 > `--compiler current` kind and the `--current-koralc <path>` flag mean **the self-hosting
@@ -74,9 +71,9 @@ so the two can keep being compared. Ordinary language work does **not** go there
 > implementation language and are stable API; the directories above are the source of truth for
 > where the code lives.
 >
-> During the retirement bridge, keep those flags as compatibility aliases. The post-cutover runner
-> should expose implementation-independent names such as `stage0`, `current`, and
-> `compat-diff`; renaming the modes and changing the build graph belong in separate changes.
+> During the retirement bridge, keep the compatibility modes as opt-in diagnostic APIs. The
+> verification gate uses `current` after fixed point; `stage0` and `compat-diff` are not semantic
+> oracles.
 
 ### Bootstrap retirement work order
 
@@ -188,9 +185,8 @@ koralc build app.koral -o out --optimize 3
 
 ### Run Tests
 
-The whole verification chain -- stage0 resolution and self-check, stage1 build,
-self-host fixed point, compatibility oracle, samples, runtime and
-toolchain gates -- is one script:
+The whole verification chain -- stage0 bootstrap, self-host fixed point, fixed-point
+compiler cases, samples, runtime and toolchain gates -- is one script:
 
 ```bash
 bash scripts/verify.sh
@@ -213,12 +209,14 @@ STAGE0="$(python3 scripts/resolve-stage0.py --print koralc)"
 
 The shared integration test runner is implemented in Koral under `tests/compiler-runner/`.
 It defaults to `--compiler current` — the implementation under development. `--compiler stage0`
-targets the pinned stage0, `--compiler compat-diff` runs both against each other, and
-`--compiler custom` takes any binary via `--compiler-bin`.
+targets the pinned stage0, `--compiler compat-diff` runs both for an opt-in diagnostic, and
+`--compiler custom` takes any binary via `--compiler-bin`. Only `current` is the full semantic gate.
 
 Important trust boundary:
 
-- **The oracle and the test harness are built by pinned stage0, never by the implementation under test.** Use the stage0 `koralc` to build both `bin/compiler/koralc` and the test runner executable. If the compiler under test built the harness, a codegen defect in it would corrupt the oracle.
+- **The test harness is built by pinned stage0, never by the implementation under test.** The
+  semantic oracle is the checked `EXPECT` contract plus the fixed-point current compiler, not the
+  stage0 compiler's behavior. Use stage0 to build the first `bin/compiler/koralc` and runner.
 - Run the stage0-built runner against the stage0-built `bin/compiler/koralc`.
 - Do not rebuild the compiler with itself and then use that next-stage binary as the default test harness; that path is reserved for explicit self-hosting validation and is not assumed stable.
 
@@ -233,8 +231,7 @@ STAGE0="$(python3 scripts/resolve-stage0.py --print koralc)"
 # 3) PRIMARY GATE — the suite against bin/compiler/koralc
 ./bin/compiler-test-runner/compiler_runner --compiler current --current-koralc bin/compiler/koralc -j=8
 
-# 4) Stage0 self-check + compatibility oracle
-./bin/compiler-test-runner/compiler_runner --compiler stage0 --stage0-koralc "$STAGE0" -j=8
+# 4) Optional migration diagnostic, not a gate
 ./bin/compiler-test-runner/compiler_runner --compiler compat-diff --stage0-koralc "$STAGE0" --current-koralc bin/compiler/koralc -j=8
 ```
 
@@ -249,7 +246,7 @@ Common options:
 - `--compiler-bin <path>`: explicit compiler executable path when `--compiler custom`
 - `--current-koralc <path>`: explicit path of the self-hosting compiler (built from `compiler/`)
 - `--stage0-koralc <path>`: explicit pinned native stage0 executable path
-- `--compare-diagnostics`: accepted for compatibility — diagnostic comparison is now always on (see below)
+- `--compare-diagnostics`: accepted for the optional compatibility mode — diagnostic comparison is always on there
 - `--report-file <path>`: write stable summary log (default: `tests/compiler-cases_output/_reports/latest-summary.log`)
 - `--verbose`: print per-case command lines
 - `-h`, `--help`: print usage
@@ -292,14 +289,14 @@ Windows notes:
 - **Path canonical form is `/`**, on every platform. `Path.normalize()` unifies
   separators to `/` and resolves `.`/`..`; `Path.join` joins with `/`. The
   platform separator is produced only at the syscall boundary, inside
-  `std/koral_runtime.c`. Both compilers render diagnostics in that form, so the
-  differential oracle can require byte-identical text.
+  `std/koral_runtime.c`. The optional compatibility diagnostic can compare the
+  canonical rendering byte-for-byte.
 - `host_os().is_windows()` in `std/os` derives the answer from the target value
   runtime was compiled for, not from `OS` or any other environment variable --
   an env sniff returns "no" in a stripped environment and then `.exe` naming and
   PATH splitting both come out wrong.
 - The default self-hosting compiler path is auto-selected as `bin/compiler/koralc.exe`. A compiler path written the POSIX way (`bin/compiler/koralc`, `""`) still resolves: the test runner tries the literal path, then `.exe`, then the native stage0 target-triple directory.
-- Both compilers resolve clang in this order: `KORAL_CLANG`, `clang` on PATH,
+- compiler binaries resolve clang in this order: `KORAL_CLANG`, `clang` on PATH,
   the sibling clang next to a resolved `swift` / `swiftc`, then known platform
   locations. Set `KORAL_CLANG` to an absolute executable path for hermetic or
   stripped-PATH builds; an invalid override is an error, not a silent fallback.
@@ -1111,7 +1108,7 @@ Use these files as the authoritative references:
 1. **Document first**: update the governing doc in `docs/` (which one is decided by `docs/README.md`), or `tests/README.md` / toolchain docs when behavior, workflow, or validation steps change.
 2. **Update implementation**: change compiler/runtime/toolchain code only after the doc baseline is updated.
 3. **Update tests**: update existing expectations or add regression coverage before merge.
-4. **Validate the build order**: rebuild the stage0 if it changed, rebuild the compiler with the stage0, then run the shared runner against `bin/compiler/koralc` (primary) and the stage0 self-check.
+4. **Validate the build order**: rebuild the compiler and runner with the pinned stage0, reach fixed point, then run the shared runner against the fixed-point `koralc`. Stage0-to-current diffing is optional diagnostic evidence, not the semantic gate.
 5. **Validate samples**: build representative samples after compiler/runtime changes.
 6. **Validate toolchain**: run formatter and/or doc-generator validation when formatting rules, std surface, or generated docs are affected.
 7. **Self-review**: confirm the diff aligns with the updated docs and the checklist below.
@@ -1121,7 +1118,7 @@ Use these files as the authoritative references:
 #### Compiler changes (primary first; stage0-built artifacts)
 
 Use this order when changing compiler, std, runtime, or test-runner behavior. The suite you
-optimize for is the **bootstrap** one; the stage0 builds the artifacts but is not the gate.
+optimize for is the **fixed-point current** one; stage0 only bootstraps the first generation.
 
 ```bash
 # 1) Build the pinned stage0 (only when it changed or is missing)
@@ -1133,15 +1130,14 @@ cd ..
 "" build --package-config compiler/koral.toml --target-module koralc --release -o bin/compiler
 "" build --package-config tests/compiler-runner/koral.toml --target-module compiler_runner -o bin/compiler-test-runner
 
-# 3) PRIMARY GATE — run the suite against bin/compiler/koralc
+# 3) Reach fixed point, then run the primary gate against the self-hosted compiler
 ./bin/compiler-test-runner/compiler_runner --compiler current --current-koralc bin/compiler/koralc -j=8
 
-# 4) Seed self-check and the differential oracle, when the stage0 or cross-compiler agreement is in scope
-./bin/compiler-test-runner/compiler_runner --compiler stage0 --stage0-koralc "" -j=8
+# 4) Optional migration diagnostic, when cross-version agreement is specifically in scope
 ./bin/compiler-test-runner/compiler_runner --compiler compat-diff --stage0-koralc "" --current-koralc bin/compiler/koralc -j=8
 ```
 
-Do not use a bootstrap-built next-stage binary as the default test harness unless the task is explicitly self-hosting validation.
+The runner itself remains stage0-built; the compiler-under-test is the fixed-point stage.
 
 #### Bootstrap changes
 
@@ -1215,10 +1211,10 @@ through `koral` keeps the production and test targets on the same source graph.
 
 - [ ] The governing doc was updated before or alongside the code change.
 - [ ] The change lands in `compiler/` first; `bootstrap/` is touched only to keep the frozen oracle honest.
-- [ ] Build provenance holds: the oracle and the test harness are built by the pinned stage0, never by the implementation under test.
+- [ ] Build provenance holds: the first compiler generation and the test harness are built by the pinned stage0, never by the implementation under test.
 - [ ] A bootstrap-related change keeps the current stage0 subset and does not promote an unverified
       local compiler into a new stage0.
-- [ ] The shared test runner passes for **`--compiler current` (the primary implementation)** and the stage0 self-check when affected.
+- [ ] The fixed-point compiler passes the full shared test runner with **`--compiler current`**.
 - [ ] Samples are built when the compiler/runtime surface changes.
 - [ ] Toolchain validation is rerun when formatting or docs are affected.
 - [ ] The final diff documents the exact verification performed.

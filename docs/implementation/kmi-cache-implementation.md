@@ -55,7 +55,7 @@ The maintained gates are:
 3. changed interface/module/dependency/compiler/target: full miss;
 4. damaged manifest or artifact: miss without bad output;
 5. new generic specialization: full fallback and correct new specialization;
-6. full 1496-case suite and compat diff;
+6. full fixed-point compiler-case suite;
 7. fixed point, runtime/std pins, and 519 capability tests;
 8. on the macOS/aarch64 warm-build reference environment, a no-change or root-implementation-only hello-world rebuild is below one second.
 

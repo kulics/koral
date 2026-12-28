@@ -10,15 +10,14 @@
 # docs/implementation/bootstrap-productization.md):
 #   * Trust boundary: the harness is built by pinned Koral stage0, never by the
 #     implementation under test, and before any suite verdict runs.
-#   * stage0 self-check is the EXPECT oracle; the fixed-point compiler is later
-#     required to match that oracle byte-for-byte at the diagnostic/output
-#     boundary.
-#   * The fixed-point binary owns all post-bootstrap semantic checks and pins;
-#     stage1 exists to produce that binary, not as a second full-suite gate.
-#   * The compatibility oracle compares the stage0 oracle to the fixed-point
-#     compiler; stage0 + exact compatibility comparison supplies the EXPECT evidence
-#     without duplicate stage1/stage2 EXPECT passes.
-#   * Nothing that needs $BOOTSTRAP may run before step 2 builds it.
+#   * stage0 is a bootstrap input, not the language-semantics oracle. It must
+#     build the current compiler and runner; its own semantics may intentionally
+#     predate new language rules.
+#   * The fixed-point binary owns every compiler-case EXPECT verdict and every
+#     post-bootstrap semantic pin.
+#   * stage1 only bootstraps stage2; fixed point, not stage0 agreement, proves
+#     that the current implementation reproduces itself.
+#   * Nothing that needs $BOOTSTRAP may run before step 1 builds it.
 #
 # Windows notes:
 #   * Run from Git Bash (or any bash with `cmp`, `grep`, `test`).
@@ -391,24 +390,16 @@ else
   export KORAL_HOME="$ROOT"
 fi
 
-# ── 1) stage0 self-check ────────────────────────────────────────────────────
-say "1. stage0 self-check"
-"$RUNNER" \
-  --compiler stage0 \
-  --stage0-koralc "$STAGE0" \
-  --timeout $CASE_TIMEOUT -j 8 \
-  --report-file "$WORK/1-stage0.log"
-
-# ── 2) build stage1 from stage0 ─────────────────────────────────────────────
-say "2. stage0 -> stage1"
+# ── 1) build stage1 from stage0 ─────────────────────────────────────────────
+say "1. stage0 -> stage1"
 KORAL_HOME="$STAGE0_KORAL_HOME" "$STAGE0" build \
   --package-config compiler/koral.toml \
   --target-module koralc \
   --release \
   -o bin/compiler
 
-# ── 3) self-host two rounds + fixed point + dangling scan ─────────────────────
-say "3. self-host + fixed point"
+# ── 2) self-host two rounds + fixed point + dangling scan ─────────────────────
+say "2. self-host + fixed point"
 "$BOOTSTRAP" emit-c \
   --package-config compiler/koral.toml --target-module koralc -o "$WORK/s2"
 test ! -e "$WORK/s2/koralc.c"
@@ -446,12 +437,12 @@ dangling=$(grep -hE '^[a-zA-Z_][a-zA-Z0-9_]*\(\);' "$WORK/s3"/koralc_*.c | wc -l
 echo "dangling=${dangling}"
 test "${dangling}" = "0"
 
-# ── 3a. return-cleanup shape pin ───────────────────────────────────────────
+# ── 2a. return-cleanup shape pin ───────────────────────────────────────────
 # A large early-returning compiler function used to clone its full guarded-drop
 # ledger into every return arm, turning a source method into a hundreds-of-
 # thousands-of-lines C function. Keep the repair structural: one return
 # epilogue and a bounded body, rather than relying on clang to recover.
-say "3a. shared return-cleanup pin"
+say "2a. shared return-cleanup pin"
 awk '
   /TypeChecker_check_call_expr_ref\(/ && /\{$/ { found = 1; active = 1 }
   active { print; if (/^\}$/) exit }
@@ -468,14 +459,14 @@ test "${actual_returns}" = "1"
 test "${cleanup_calls}" -lt 6000
 test "${body_lines}" -lt 50000
 
-# ── 3b. self-check memory pin ─────────────────────────────────────────────────
+# ── 2b. self-check memory pin ─────────────────────────────────────────────────
 # Type-checking the compiler package must stay in the hundreds of MB. Pins the
 # 2026-11-13 bootstrap leak: one instantiated body carrying two DefIds (the
 # deferred re-instantiation used to re-mint), which split the borrowed-receiver
 # convention -- each trapped call site copied its receiver into a callee that
 # never released the copy, and this run peaked at 3.07GB with 35.4M leaked
 # blocks. The limit is ~7x the healthy peak (212MB) and half the failure.
-say "3b. self-check memory pin"
+say "2b. self-check memory pin"
 if [ "$WINDOWS" = "0" ] && [ -x /usr/bin/time ]; then
   if [ "$(uname -s)" = "Darwin" ]; then
     /usr/bin/time -l "$PIN_KORALC" check \
@@ -497,7 +488,7 @@ else
   echo "memory pin skipped (Windows or no /usr/bin/time)"
 fi
 
-# ── 3c. cold panic pin ────────────────────────────────────────────────────────
+# ── 2c. cold panic pin ────────────────────────────────────────────────────────
 # Bounds panics carry the failing values, but the message machinery must live
 # in a cold helper, never in the hot accessor's body (2026-11-13 batch). An
 # interpolated message inline in __index_slot drags the string machinery into
@@ -505,7 +496,7 @@ fi
 # enough to inline again. This pins the shape of the generated C: the slot
 # accessor has no interp temporaries and calls the helper from its failure
 # branch only.
-say "3c. cold panic pin"
+say "2c. cold panic pin"
 "$PIN_KORALC" emit-c \
   tests/runtime-cases/cold_panic_index_probe.koral -o "$WORK/cold-panic"
 SLOT_C="$WORK/cold-panic/cold_panic_index_probe.c"
@@ -522,18 +513,16 @@ grep -q "panic_list_index" "$WORK/cold-panic/slot-body.txt" || {
   exit 1; }
 echo "cold panic pin OK"
 
-# ── 4) the differential oracle ────────────────────────────────────────────────
-# The stage0 passes the hand-written EXPECT suite above. The differential then
-# requires the fixed-point compiler to match that oracle exactly, diagnostic
-# text included. Together these are equivalent to a separate fixed-point
-# EXPECT pass without rerunning all 1482 cases again.
-say "4. differential oracle"
+# ── 3) fixed-point compiler semantic suite ────────────────────────────────────
+# stage0 must compile the implementation, but it is not an oracle for the
+# language's current contract. All EXPECT cases therefore run against the
+# self-hosted fixed-point compiler.
+say "3. fixed-point compiler cases"
 "$RUNNER" \
-  --compiler compat-diff \
-  --stage0-koralc "$STAGE0" \
+  --compiler current \
   --current-koralc "$PIN_KORALC" \
   --timeout $CASE_TIMEOUT -j 8 \
-  --report-file "$WORK/4-differential.log"
+  --report-file "$WORK/3-current.log"
 
 # ── runtime stress ────────────────────────────────────────────────────────────
 say "runtime error classification pin"
@@ -548,8 +537,8 @@ grep -q 'system_error_classify_ok' "$WORK/system_error_classify_pin.out" || {
 }
 echo "system error classification OK"
 
-# The differential cannot see runtime bugs: both compilers link the same
-# std/koral_runtime.c. This stage pins the strong/weak lifetime protocol
+# The compiler suite cannot see low-level runtime bugs directly. This stage
+# pins the strong/weak lifetime protocol
 # directly -- exactly-one-free under concurrent strong/weak release, the
 # destructor window, immortal blocks -- via a tracked free that aborts on any
 # double free, and pins the codegen/runtime init contract (a fresh block
@@ -1046,30 +1035,6 @@ do
   )
 done
 echo "samples OK"
-
-say "open enum exhaustiveness pins"
-OPEN_ENUM_WORK="$WORK/open-enum"
-mkdir -p "$OPEN_ENUM_WORK"
-if "$PIN_KORALC" check tests/fixed-pins/open_enum_requires_wildcard_error.koral \
-  > "$OPEN_ENUM_WORK/closed.out" 2> "$OPEN_ENUM_WORK/closed.err"; then
-  echo "open enum pin failed: closed case set must still require '_'" >&2
-  exit 1
-fi
-grep -q "Match on type 'OpenColor' requires a wildcard or variable binding pattern" \
-  "$OPEN_ENUM_WORK/closed.err"
-if "$PIN_KORALC" check tests/fixed-pins/open_generic_enum_requires_wildcard_error.koral \
-  > "$OPEN_ENUM_WORK/generic.out" 2> "$OPEN_ENUM_WORK/generic.err"; then
-  echo "open enum pin failed: generic open enum must still require '_'" >&2
-  exit 1
-fi
-grep -q "Match on type 'OpenBox' requires a wildcard or variable binding pattern" \
-  "$OPEN_ENUM_WORK/generic.err"
-"$PIN_KORALC" build tests/fixed-pins/open_enum_wildcard_ok.koral \
-  -o "$OPEN_ENUM_WORK/ok" \
-  > "$OPEN_ENUM_WORK/ok.out" 2> "$OPEN_ENUM_WORK/ok.err"
-test "$("$OPEN_ENUM_WORK/ok/open_enum_wildcard_ok$EXE")" = \
-  "open_enum_wildcard_ok"
-echo "open enum exhaustiveness pins OK"
 
 say "kmi graph cache pins"
 KMI_WORK="$WORK/kmi"

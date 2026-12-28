@@ -37,7 +37,8 @@
   做弃旧，`__index_slot` 只服务成员写与引用位；`[]` 内建覆盖行已登记 design-axioms。
 - **双界检查进发射路径**（已随锁定案删除——窗口访问只发自身 len 界 `i < w.len`；
   陈旧槽由锁结构性封死）
-- **六步验证链照走**（含 differential oracle）；两编译器一条声明两个 DefId 的坑见在案记忆。
+- **完整自举验证链照走**（fixed point + fixed-point compiler suite）；两次构建仍可能遇到同一
+  声明铸出两个 DefId 的坑，见在案记忆。
 
 ### P2 std 切片面 + 修改纪律
 

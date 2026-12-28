@@ -10,9 +10,10 @@
 
 ## Prepare compiler binaries
 
-`compiler/` is the primary implementation. The suite is gated on `compiler/` first and uses a
-pinned native Koral stage0 to build the harness and stage1. The trust boundary remains:
-the runner is built by stage0, never by the compiler being tested.
+`compiler/` is the primary implementation. A pinned native Koral stage0 builds the
+harness and the first compiler generation; the self-hosted fixed-point compiler
+is the semantic test target. Stage0 is a bootstrap input, not the language
+behavior oracle.
 
 Resolve the stage0 and build the compiler and shared runner:
 
@@ -34,12 +35,6 @@ may be omitted):
 ./bin/compiler-test-runner/compiler_runner --compiler current --current-koralc bin/compiler/koralc -j=8
 ```
 
-Stage0 self-check:
-
-```bash
-./bin/compiler-test-runner/compiler_runner --compiler stage0 --stage0-koralc "$STAGE0" -j=8
-```
-
 Run against a custom compiler binary:
 
 ```bash
@@ -58,12 +53,13 @@ Useful flags:
 
 `--filter` uses plain substring matching only. It does not accept regular expressions, so focused semantic reruns should pass exact case-name substrings one-by-one.
 
-## Compatibility oracle (`--compiler compat-diff`)
+## Optional compatibility diagnostics (`--compiler compat-diff`)
 
-Each of the modes above checks one compiler against the `// EXPECT` comments in
-the case file — a hand-written oracle. This mode checks **the two compilers
-against each other**. The pinned Koral stage0 keeps the cross-check independent of
-the self-host fixed point.
+Each normal mode checks one compiler against the `// EXPECT` comments in the
+case file. `compat-diff` instead compares a migration candidate with the pinned
+stage0. It is an opt-in diagnostic tool for release compatibility work, not a
+repository gate: intentional language changes make old and current semantics
+differ, and the fixed-point `current` suite remains authoritative.
 
 ```bash
 ./bin/compiler-test-runner/compiler_runner \
@@ -224,7 +220,8 @@ for case_name in "${cases[@]}"; do
 done
 ```
 
-Swap the compiler arguments to rerun the same bucket as a stage0 self-check:
+To inspect the bootstrap compiler's behavior for a narrowly selected migration
+case, use:
 
 ```bash
 ./bin/compiler-test-runner/compiler_runner --compiler stage0 --stage0-koralc "$STAGE0" --filter "$case_name"
