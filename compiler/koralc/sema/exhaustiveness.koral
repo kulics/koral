@@ -219,7 +219,14 @@ given ExhaustivenessChecker {
     public check(self): Result[Void] = {
         if self.subject_is_non_exhaustive_enum() then {
             let _ = self.check_unreachable_patterns() or return;
-            return Result[Void].Ok({});
+            for pattern in self.patterns then {
+                if is_catchall(pattern) then {
+                    return Result[Void].Ok({});
+                };
+            };
+            return Result[Void].Error(
+                self.missing_catchall_message(self.exhaustiveness_type_name()),
+            );
         };
 
         when self.finite_pattern_witnesses() in {
@@ -1289,7 +1296,9 @@ given ExhaustivenessChecker {
                 );
             };
 
-            when remaining_space in {
+            if self.subject_is_non_exhaustive_enum() and is_catchall(p) then {
+                remaining_space = Option[PatternSpace].None();
+            } else when remaining_space in {
                 .Some(space) then {
                     let reduced = self.subtract_pattern(space, p, self.subject_type);
                     // A weak binding or a refutable list slot has approximate
