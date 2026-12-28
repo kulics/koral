@@ -1,0 +1,419 @@
+using "koralc/identity" { ... };
+using "std/os" { ... };
+public #let kmi_schema_version: Int = 2;
+
+public type KmiGraphInput(
+    protected graph: ResolvedModuleGraph,
+    protected compiler_identity: String,
+    protected target_identity: String,
+    protected optimize_args: List[String],
+    protected linked_libraries: List[String],
+    protected c_sources: List[String],
+    protected runtime_std_manifest_path: Option[String],
+);
+
+public type KmiCacheEntry(
+    protected key: String,
+    protected manifest_path: Path,
+    protected artifact_dir: Path,
+    protected compiler_identity: String,
+    protected target_identity: String,
+    protected module_records: List[String],
+    protected source_records: List[String],
+    protected dependency_records: List[String],
+);
+
+public type KmiRestoredFile(
+    protected name: String,
+    protected path: Path,
+);
+
+public type KmiStagedPublication(
+    protected entry: KmiCacheEntry,
+    protected artifact_temp_dir: Path,
+    protected manifest_temp_path: Path,
+);
+
+private let append_kmi_input(
+    builder: StringBuilder,
+    label: String,
+    value: String,
+): Void = {
+    builder.push_string(label);
+    builder.push_byte('=');
+    builder.push_string(value);
+    builder.push_byte('\n');
+};
+
+private let kmi_file_digest(path: String): Result[String] = {
+    let text = read_text_file(path.to_path()) or return;
+    return Result[String].Ok(module_identity_hash(text));
+};
+
+private let kmi_import_kind_key(kind: ImportKind): String = {
+    return when kind in {
+        .Local() then "local",
+        .MemberImport() then "member",
+        .ModuleImport() then "module",
+        .BatchImport() then "batch",
+    };
+};
+
+public let make_kmi_cache_entry(
+    cache_base: Path,
+    input: KmiGraphInput,
+): Result[KmiCacheEntry] = {
+    let mutable graph_input = StringBuilder.new();
+    append_kmi_input(
+        graph_input,
+        "schema",
+        "koral-module-interface-v\(kmi_schema_version)",
+    );
+    append_kmi_input(
+        graph_input,
+        "compiler",
+        input.compiler_identity,
+    );
+    append_kmi_input(
+        graph_input,
+        "target",
+        input.target_identity,
+    );
+    append_kmi_input(
+        graph_input,
+        "root-module",
+        input.graph.root_module_path,
+    );
+    append_kmi_input(
+        graph_input,
+        "optimize",
+        input.optimize_args.join_to_string("\n"),
+    );
+    append_kmi_input(
+        graph_input,
+        "libraries",
+        input.linked_libraries.join_to_string("\n"),
+    );
+
+    let mutable source_files = List[String].new();
+    let mutable source_records = List[String].new();
+    for source_file in input.graph.source_files then {
+        source_files.push(source_file);
+    };
+    source_files.sort();
+    for source_file in source_files then {
+        let canonical = canonical_path(source_file.to_path()) or return;
+        let digest = kmi_file_digest(canonical.to_string()) or return;
+        source_records.push("\(canonical.to_string())|\(digest)");
+        append_kmi_input(
+            graph_input,
+            "source",
+            "\(canonical.to_string())|\(digest)",
+        );
+    };
+
+    let mutable module_paths = List[String].new();
+    let mutable module_records = List[String].new();
+    for path in input.graph.module_paths then {
+        module_paths.push(path.join_to_string("."));
+    };
+    module_paths.sort();
+    for path in module_paths then {
+        append_kmi_input(
+            graph_input,
+            "module",
+            path,
+        );
+        when input.graph.module_symbol_keys.get(path) in {
+            .Some(symbol_key) then append_kmi_input(
+                graph_input,
+                "module-symbol",
+                "\(path)|\(symbol_key)",
+            ),
+            .None() then {},
+        };
+        module_records.push(
+            "\(path)|\(input.graph.module_symbol_keys.get(path) or else "")",
+        );
+    };
+
+    let mutable edge_keys = List[String].new();
+    for edge in input.graph.import_graph.edges then {
+        let source_file = edge.source_file or else "";
+        let filter_key = when edge.filter.is_empty() in {
+            true then "",
+            false then edge.filter.count().to_string(),
+        };
+        edge_keys.push(
+            "\(edge.source.join_to_string("."))|\(edge.target.join_to_string("."))|\(kmi_import_kind_key(edge.kind))|\(source_file)|\(filter_key)|\(edge.sequence.to_string())",
+        );
+    };
+    edge_keys.sort();
+    for edge_key in edge_keys then {
+        append_kmi_input(graph_input, "edge", edge_key);
+    };
+
+    let mutable c_sources = input.c_sources;
+    c_sources.sort();
+    for c_source in c_sources then {
+        let canonical = canonical_path(c_source.to_path()) or return;
+        append_kmi_input(
+            graph_input,
+            "c-source",
+            "\(canonical.to_string())|\(kmi_file_digest(canonical.to_string()) or return)",
+        );
+    };
+
+    when input.runtime_std_manifest_path in {
+        .Some(path) then {
+            let canonical = canonical_path(path.to_path()) or return;
+            append_kmi_input(
+                graph_input,
+                "std-manifest",
+                "\(canonical.to_string())|\(kmi_file_digest(canonical.to_string()) or return)",
+            );
+        },
+        .None() then append_kmi_input(graph_input, "std-manifest", ""),
+    };
+
+    let key = module_identity_hash(graph_input.to_string());
+    let version_dir = cache_base.join("kmi").join("v\(kmi_schema_version)");
+    return Result[KmiCacheEntry].Ok(
+        KmiCacheEntry(
+            key,
+            version_dir.join("\(key).kmi"),
+            version_dir.join("\(key).d"),
+            input.compiler_identity,
+            input.target_identity,
+            module_records,
+            source_records,
+            edge_keys,
+        ),
+    );
+};
+
+private let kmi_cache_file_eligible(name: String): Bool = {
+    return name.ends_with(".c")
+        or name.ends_with(".h")
+        or name.ends_with(".txt");
+};
+
+public let stage_kmi_cache(
+    entry: KmiCacheEntry,
+    artifact_paths: List[Path],
+): Result[KmiStagedPublication] = {
+    let version_dir = entry.manifest_path.dir_name();
+    create_dir_all(version_dir) or return;
+    let temp_dir = entry.artifact_dir.to_string() + ".tmp";
+    if path_exists(temp_dir.to_path()) then {
+        remove_dir_all(temp_dir) or return;
+    };
+    create_dir(temp_dir.to_path()) or return;
+
+    let mutable files = List[Pair[String, String]].new();
+    let mutable seen_names = Set[String].new();
+    for artifact_path in artifact_paths then {
+        if not path_exists(artifact_path) then {
+            continue;
+        };
+        let name = artifact_path.base_name();
+        if not kmi_cache_file_eligible(name)
+            or name.contains("/")
+            or name.contains("\\")
+            or seen_names.contains(name) then {
+            continue;
+        };
+        let digest = kmi_file_digest(artifact_path.to_string()) or return;
+        copy_file(artifact_path, to = temp_dir.to_path().join(name)) or return;
+        files.push(Pair[String, String](name, digest));
+        seen_names.insert(name);
+    };
+    files.sort_by((pair) => pair.first);
+    if files.is_empty() then {
+        let _ = remove_dir_all(temp_dir);
+        return Result[KmiStagedPublication].Error(
+            "KMI publication found no generated artifacts",
+        );
+    };
+
+    let mutable manifest = StringBuilder.new();
+    manifest.push_string("KORAL-KMI\n");
+    append_kmi_input(manifest, "schema", kmi_schema_version.to_string());
+    append_kmi_input(manifest, "key", entry.key);
+    append_kmi_input(manifest, "compiler", entry.compiler_identity);
+    append_kmi_input(manifest, "target", entry.target_identity);
+    append_kmi_input(manifest, "boundary", "closed-graph-exact");
+    append_kmi_input(manifest, "generic", "graph-keyed");
+    append_kmi_input(
+        manifest,
+        "modules",
+        entry.module_records.count().to_string(),
+    );
+    for record in entry.module_records then {
+        append_kmi_input(manifest, "module", record);
+    };
+    append_kmi_input(
+        manifest,
+        "sources",
+        entry.source_records.count().to_string(),
+    );
+    for record in entry.source_records then {
+        append_kmi_input(manifest, "source", record);
+    };
+    for record in entry.dependency_records then {
+        append_kmi_input(manifest, "dependency", record);
+    };
+    append_kmi_input(manifest, "files", files.count().to_string());
+    for file in files then {
+        append_kmi_input(
+            manifest,
+            "file",
+            "\(file.first)\t\(file.second)",
+        );
+    };
+
+    let manifest_temp = entry.manifest_path.to_string() + ".tmp";
+    write_text_file(manifest_temp.to_path(), content = manifest.to_string()) or return;
+    return Result[KmiStagedPublication].Ok(
+        KmiStagedPublication(
+            entry,
+            temp_dir.to_path(),
+            manifest_temp.to_path(),
+        ),
+    );
+};
+
+public let commit_kmi_cache(staged: KmiStagedPublication): Result[Void] = {
+    let entry = staged.entry;
+    if path_exists(entry.artifact_dir) then {
+        remove_dir_all(entry.artifact_dir) or return;
+    };
+    if path_exists(entry.manifest_path) then {
+        remove_file(entry.manifest_path) or return;
+    };
+    rename_path(staged.artifact_temp_dir, to = entry.artifact_dir) or return;
+    rename_path(staged.manifest_temp_path, to = entry.manifest_path) or return;
+    return Result[Void].Ok({});
+};
+
+public let discard_kmi_cache(staged: KmiStagedPublication): Void = {
+    if path_exists(staged.artifact_temp_dir) then {
+        let _ = remove_dir_all(staged.artifact_temp_dir);
+    };
+    if path_exists(staged.manifest_temp_path) then {
+        let _ = remove_file(staged.manifest_temp_path);
+    };
+};
+
+public let restore_kmi_cache(
+    entry: KmiCacheEntry,
+    destination: Path,
+): Result[List[KmiRestoredFile]] = {
+    let manifest = read_text_file(entry.manifest_path) or return;
+    let lines = manifest.split("\n");
+
+    let mutable restored = List[KmiRestoredFile].new();
+    create_dir_all(destination) or return;
+    let mutable saw_magic = false;
+    let mutable saw_schema = false;
+    let mutable saw_key = false;
+    let mutable saw_compiler = false;
+    let mutable saw_target = false;
+    let mutable expected_file_count = -1;
+    let mutable file_records = List[Pair[String, String]].new();
+    let mutable file_names = Set[String].new();
+    for line in lines then {
+        if not saw_magic then {
+            if line != "KORAL-KMI" then {
+                return Result[List[KmiRestoredFile]].Error("invalid KMI magic");
+            };
+            saw_magic = true;
+            continue;
+        };
+        when line.split_once("=") in {
+            .Some(pair) then {
+                if pair.first == "schema" then {
+                    if pair.second != kmi_schema_version.to_string() then {
+                        return Result[List[KmiRestoredFile]].Error("KMI schema mismatch");
+                    };
+                    saw_schema = true;
+                } else if pair.first == "key" then {
+                    if pair.second != entry.key then {
+                        return Result[List[KmiRestoredFile]].Error("KMI key mismatch");
+                    };
+                    saw_key = true;
+                } else if pair.first == "compiler" then {
+                    if pair.second != entry.compiler_identity then {
+                        return Result[List[KmiRestoredFile]].Error("KMI compiler mismatch");
+                    };
+                    saw_compiler = true;
+                } else if pair.first == "target" then {
+                    if pair.second != entry.target_identity then {
+                        return Result[List[KmiRestoredFile]].Error("KMI target mismatch");
+                    };
+                    saw_target = true;
+                } else if pair.first == "files" then {
+                    when Int.parse(pair.second) in {
+                        .Ok(count) then {
+                            expected_file_count = count;
+                        },
+                        .Error(_) then {
+                            return Result[List[KmiRestoredFile]].Error(
+                                "invalid KMI file count",
+                            );
+                        },
+                    };
+                } else if pair.first == "file" then {
+                    when pair.second.split_once("\t") in {
+                        .Some(file_pair) then {
+                            let name = file_pair.first;
+                            if name.is_empty()
+                                or name.contains("/")
+                                or name.contains("\\")
+                                or file_names.contains(name) then {
+                                return Result[List[KmiRestoredFile]].Error(
+                                    "KMI contains invalid artifact name",
+                                );
+                            };
+                            file_names.insert(name);
+                            file_records.push(
+                                Pair[String, String](name, file_pair.second),
+                            );
+                        },
+                        .None() then {
+                            return Result[List[KmiRestoredFile]].Error(
+                                "invalid KMI file record",
+                            );
+                        },
+                    };
+                }
+            },
+            .None() then {},
+        };
+    };
+    if not saw_schema
+        or not saw_key
+        or not saw_compiler
+        or not saw_target
+        or expected_file_count < 0
+        or file_records.count() != expected_file_count then {
+        return Result[List[KmiRestoredFile]].Error("incomplete KMI manifest");
+    };
+    let mutable validated = List[Pair[String, Path]].new();
+    for record in file_records then {
+        let source = entry.artifact_dir.join(record.first);
+        let actual_digest = kmi_file_digest(source.to_string()) or return;
+        if actual_digest != record.second then {
+            return Result[List[KmiRestoredFile]].Error(
+                "KMI artifact digest mismatch",
+            );
+        };
+        validated.push(Pair[String, Path](record.first, source));
+    };
+    for pair in validated then {
+        let target = destination.join(pair.first);
+        copy_file(pair.second, to = target) or return;
+        restored.push(KmiRestoredFile(pair.first, target));
+    };
+    return Result[List[KmiRestoredFile]].Ok(restored);
+};

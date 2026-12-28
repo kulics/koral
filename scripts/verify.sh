@@ -1047,6 +1047,55 @@ do
 done
 echo "samples OK"
 
+say "kmi graph cache pins"
+KMI_WORK="$WORK/kmi"
+KMI_CACHE="$KMI_WORK/cache"
+mkdir -p "$KMI_WORK" "$KMI_CACHE"
+cat > "$KMI_WORK/main.koral" <<'EOF'
+using "std/io" { ... };
+let identity[T: Any](value: T): T = value;
+let main(): Void = println(identity("kmi-cache"));
+EOF
+KORAL_CACHE_DIR="$KMI_CACHE" KORAL_PROFILE_PHASES=1 \
+  "$PIN_KORALC" build "$KMI_WORK/main.koral" -o "$KMI_WORK/cold" \
+  > "$KMI_WORK/cold.out" 2> "$KMI_WORK/cold.err"
+grep -q '\[kmi\].*published' "$KMI_WORK/cold.err"
+KMI_MANIFEST="$(find "$KMI_CACHE/kmi/v2" -name '*.kmi' -type f -print -quit)"
+test -s "$KMI_MANIFEST"
+KMI_FILE_COUNT="$(sed -n 's/^files=//p' "$KMI_MANIFEST")"
+KMI_FILE_RECORDS="$(grep -c '^file=' "$KMI_MANIFEST")"
+test "$KMI_FILE_COUNT" = "$KMI_FILE_RECORDS"
+KORAL_CACHE_DIR="$KMI_CACHE" KORAL_PROFILE_PHASES=1 \
+  "$PIN_KORALC" build "$KMI_WORK/main.koral" -o "$KMI_WORK/warm" \
+  > "$KMI_WORK/warm.out" 2> "$KMI_WORK/warm.err"
+grep -q '\[kmi\].*hit' "$KMI_WORK/warm.err"
+test "$("$KMI_WORK/warm/main$EXE")" = "kmi-cache"
+
+sed -i.bak 's/^schema=2$/schema=999/' "$KMI_MANIFEST"
+KORAL_CACHE_DIR="$KMI_CACHE" KORAL_PROFILE_PHASES=1 \
+  "$PIN_KORALC" build "$KMI_WORK/main.koral" -o "$KMI_WORK/corrupt-rebuild" \
+  > "$KMI_WORK/corrupt.out" 2> "$KMI_WORK/corrupt.err"
+grep -q 'KMI schema mismatch' "$KMI_WORK/corrupt.err"
+
+sed '$d' "$KMI_MANIFEST" > "$KMI_MANIFEST.truncated"
+mv "$KMI_MANIFEST.truncated" "$KMI_MANIFEST"
+KORAL_CACHE_DIR="$KMI_CACHE" KORAL_PROFILE_PHASES=1 \
+  "$PIN_KORALC" build "$KMI_WORK/main.koral" -o "$KMI_WORK/truncated-rebuild" \
+  > "$KMI_WORK/truncated.out" 2> "$KMI_WORK/truncated.err"
+grep -q 'incomplete KMI manifest' "$KMI_WORK/truncated.err"
+
+cat > "$KMI_WORK/main.koral" <<'EOF'
+using "std/io" { ... };
+let identity[T: Any](value: T): T = value;
+let main(): Void = println(identity(42));
+EOF
+KORAL_CACHE_DIR="$KMI_CACHE" KORAL_PROFILE_PHASES=1 \
+  "$PIN_KORALC" build "$KMI_WORK/main.koral" -o "$KMI_WORK/generic-change" \
+  > "$KMI_WORK/generic-change.out" 2> "$KMI_WORK/generic-change.err"
+grep -q '\[kmi\].*miss' "$KMI_WORK/generic-change.err"
+test "$("$KMI_WORK/generic-change/main$EXE")" = "42"
+echo "KMI cache pins OK"
+
 say "std/testing: dual-compiler matrix"
 TEST_OUT="$WORK/testing"
 mkdir -p "$TEST_OUT/stage0" "$TEST_OUT/fixed"

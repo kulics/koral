@@ -49,6 +49,7 @@ private type EmitCOutput(
     c_sources: List[String],
     linked_libraries: List[String],
     runtime_std_manifest_path: Option[String],
+    kmi_entry_to_publish: Option[KmiCacheEntry],
 );
 
 private type NativeCompileUnit(
@@ -2389,6 +2390,7 @@ private let lower_mir_after_typecheck(
         );
     };
     let mutable mono_program = mono_output.mono_program.unwrap();
+    context.drop_concrete_bodies();
 
     trace_phase(display_name + ": mir");
     let mir_start = MonoTime.now();
@@ -2474,15 +2476,142 @@ type PreparedEmitTypecheck(
     runtime_std_manifest_path: Option[String],
 );
 
+private let kmi_compiler_identity(): String = {
+    let mutable identity = StringBuilder.new();
+    identity.push_string("koralc=");
+    identity.push_string(koralc_version);
+    identity.push_string("|runtime-abi=");
+    identity.push_string(compiler_runtime_abi_version.to_string());
+    when current_exe() in {
+        .Ok(path) then {
+            identity.push_string("|executable=");
+            identity.push_string(path.to_string());
+            when file_info(path) in {
+                .Ok(info) then {
+                    identity.push_string("|size=");
+                    identity.push_string(info.file_size().to_string());
+                    identity.push_string("|mtime=");
+                    identity.push_string(
+                        info.modified_time().to_unix_seconds().to_string(),
+                    );
+                },
+                .Error(_) then {},
+            };
+            when read_file(path) in {
+                .Ok(bytes) then {
+                    identity.push_string("|binary=");
+                    identity.push_string(module_identity_hash_bytes(bytes));
+                },
+                .Error(_) then identity.push_string("|binary=unavailable"),
+            };
+        },
+        .Error(_) then identity.push_string("|executable=unknown"),
+    };
+    return identity.to_string();
+};
+
+private let kmi_target_identity(options: InvocationOptions): String = {
+    let mutable identity = StringBuilder.new();
+    identity.push_string(host_os().name());
+    identity.push_byte('|');
+    identity.push_string(host_arch().name());
+    identity.push_string("|command=");
+    identity.push_string(options.command);
+    identity.push_string("|multi-tu-threshold=");
+    identity.push_string(generated_c_multi_tu_threshold_bytes().to_string());
+    identity.push_string("|multi-tu-disabled=");
+    identity.push_string(if generated_c_multi_tu_disabled() then "1" else "0");
+    identity.push_string("|thin-lto=");
+    identity.push_string(if generated_c_thin_lto_enabled() then "1" else "0");
+    return identity.to_string();
+};
+
+private let make_kmi_entry(
+    options: InvocationOptions,
+    prepared: PreparedCompilation,
+): Option[KmiCacheEntry] = {
+    if options.command != "build" then {
+        return Option[KmiCacheEntry].None();
+    };
+    let cache_base = object_cache_base_path() or else {
+        return Option[KmiCacheEntry].None();
+    };
+    let input = KmiGraphInput(
+        prepared.graph,
+        kmi_compiler_identity(),
+        kmi_target_identity(options),
+        options.optimize_args,
+        prepared.linked_libraries,
+        prepared.c_sources,
+        prepared.runtime_std_manifest_path,
+    );
+    return when make_kmi_cache_entry(cache_base, input) in {
+        .Ok(entry) then Option[KmiCacheEntry].Some(entry),
+        .Error(error) then {
+            if phase_timing_enabled() then {
+                eprintln("[kmi] key unavailable: \(error.message())");
+            };
+            Option[KmiCacheEntry].None()
+        },
+    };
+};
+
+private let restore_kmi_emit_output(
+    entry: KmiCacheEntry,
+    options: InvocationOptions,
+    prepared: PreparedCompilation,
+): Option[EmitCOutput] = {
+    let output_path = build_c_output_path(
+        prepared.artifact_base_name,
+        prepared.default_output_dir,
+        options.out_dir,
+    );
+    let restored = restore_kmi_cache(
+        entry,
+        output_path.dir_name(),
+    ) or let error in {
+        if phase_timing_enabled() then {
+            eprintln("[kmi] miss \(entry.key): \(error.message())");
+        };
+        return Option[EmitCOutput].None();
+    };
+    let mutable generated_sources = List[GeneratedCCompileSource].new();
+    for file in restored then {
+        if file.name.ends_with(".c") then {
+            generated_sources.push(
+                GeneratedCCompileSource(
+                    file.path.to_string(),
+                    file.name.substring(.Until(file.name.count() - 2)),
+                ),
+            );
+        };
+    };
+    generated_sources.sort_by((source) => source.source);
+    if generated_sources.is_empty() then {
+        return Option[EmitCOutput].None();
+    };
+    if phase_timing_enabled() then {
+        eprintln(
+            "[kmi] hit \(entry.key) files=\(restored.count().to_string())",
+        );
+    };
+    return Option[EmitCOutput].Some(
+        EmitCOutput(
+            output_path,
+            generated_sources,
+            prepared.c_sources,
+            prepared.linked_libraries,
+            prepared.runtime_std_manifest_path,
+            Option[KmiCacheEntry].None(),
+        ),
+    );
+};
+
 private let prepare_emit_c_typecheck(
     options: InvocationOptions,
     phase_prefix: String,
+    prepared: PreparedCompilation,
 ): Option[PreparedEmitTypecheck] = {
-    let prepared = prepare_compilation(options) or let e in {
-        eprintln(e.message());
-        return Option[PreparedEmitTypecheck].None();
-    };
-
     let output_path = build_c_output_path(
         prepared.artifact_base_name,
         prepared.default_output_dir,
@@ -2512,8 +2641,13 @@ private let prepare_emit_c_typecheck(
 private let prepare_emit_c_generation_input(
     options: InvocationOptions,
     phase_prefix: String,
+    prepared: PreparedCompilation,
 ): Option[EmitCGenerationInput] = {
-    let checked = prepare_emit_c_typecheck(options, phase_prefix) or else {
+    let checked = prepare_emit_c_typecheck(
+        options,
+        phase_prefix,
+        prepared,
+    ) or else {
         return Option[EmitCGenerationInput].None();
     };
 
@@ -2607,7 +2741,26 @@ private let emit_c(
     options: InvocationOptions,
     phase_prefix: String,
 ): Option[EmitCOutput] = {
-    let generation_input = prepare_emit_c_generation_input(options, phase_prefix) or else {
+    let prepared = prepare_compilation(options) or let error in {
+        eprintln(error.message());
+        return Option[EmitCOutput].None();
+    };
+    let kmi_entry = make_kmi_entry(options, prepared);
+    when kmi_entry in {
+        .Some(entry) then {
+            when restore_kmi_emit_output(entry, options, prepared) in {
+                .Some(output) then return Option[EmitCOutput].Some(output),
+                .None() then {},
+            };
+        },
+        .None() then {},
+    };
+
+    let generation_input = prepare_emit_c_generation_input(
+        options,
+        phase_prefix,
+        prepared,
+    ) or else {
         return Option[EmitCOutput].None();
     };
 
@@ -2646,6 +2799,7 @@ private let emit_c(
             generation_input.c_sources,
             generation_input.linked_libraries,
             generation_input.runtime_std_manifest_path,
+            kmi_entry,
         ),
     );
 };
@@ -2657,6 +2811,38 @@ private let run_emit_c(options: InvocationOptions): Int = {
     };
 };
 
+private let append_kmi_artifact_path(
+    paths: List[Path],
+    seen: Set[String],
+    path: Path,
+): Void = {
+    if path_exists(path) and not seen.contains(path.to_string()) then {
+        paths.push(path);
+        seen.insert(path.to_string());
+    };
+};
+
+private let kmi_artifact_paths(output: EmitCOutput): List[Path] = {
+    let mutable paths = List[Path].new();
+    let mutable seen = Set[String].new();
+    for generated in output.generated_sources then {
+        let source = generated.source.to_path();
+        append_kmi_artifact_path(paths, seen, source);
+        append_kmi_artifact_path(paths, seen, source.with_ext_name(".h"));
+    };
+    let out_dir = output.output_path.dir_name();
+    if output.generated_sources.count() > 1 then {
+        let c_base = output.output_path.base_name();
+        let c_ext = output.output_path.ext_name();
+        let stem = if c_ext.is_empty() then c_base
+            else c_base.substring(.Until(c_base.count() - c_ext.count()));
+        append_kmi_artifact_path(paths, seen, out_dir.join("\(stem)_common.h"));
+        append_kmi_artifact_path(paths, seen, out_dir.join("\(stem)_modules.txt"));
+    };
+    append_kmi_artifact_path(paths, seen, out_dir.join("koral_exports.h"));
+    return paths;
+};
+
 private let run_build(options: InvocationOptions): Int = {
     let output = emit_c(options, "build") or else {
         return 1;
@@ -2665,6 +2851,19 @@ private let run_build(options: InvocationOptions): Int = {
 
     let is_windows = host_os().is_windows();
     let exe_path = output_path.with_ext_name(if is_windows then ".exe" else "");
+    let staged_kmi = when output.kmi_entry_to_publish in {
+        .Some(entry) then when stage_kmi_cache(
+            entry,
+            kmi_artifact_paths(output),
+        ) in {
+            .Ok(staged) then Option[KmiStagedPublication].Some(staged),
+            .Error(error) then {
+                eprintln("warning: KMI staging failed: \(error.message())");
+                Option[KmiStagedPublication].None()
+            },
+        },
+        .None() then Option[KmiStagedPublication].None(),
+    };
 
     if not run_clang(
         output_path.to_string(),
@@ -2675,8 +2874,29 @@ private let run_build(options: InvocationOptions): Int = {
         output.runtime_std_manifest_path,
         options.optimize_args,
     ) then {
+        when staged_kmi in {
+            .Some(staged) then discard_kmi_cache(staged),
+            .None() then {},
+        };
         eprintln("clang compilation failed");
         return 1;
+    };
+
+    when staged_kmi in {
+        .Some(staged) then {
+            when commit_kmi_cache(staged) in {
+                .Ok(_) then if phase_timing_enabled() then {
+                    eprintln("[kmi] published \(staged.entry.key)");
+                },
+                .Error(error) then {
+                    discard_kmi_cache(staged);
+                    eprintln(
+                        "warning: KMI publication failed: \(error.message())",
+                    );
+                },
+            };
+        },
+        .None() then {},
     };
 
     println("Build successful: \(exe_path.to_string())");
