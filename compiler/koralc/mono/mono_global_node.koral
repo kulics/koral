@@ -67,20 +67,6 @@ let resolve_global_node_source_return_type(
     return mono.storage.context.get_function_return_type(def_id) or else fallback;
 };
 
-let mono_all_given_member_bodies_resolved(
-    mono: Monomorphizer,
-    members: List[TypedGivenMember],
-): Bool = {
-    for member_ref in members then {
-        if not mono.storage.resolved_given_member_body_ids.contains(
-            member_ref.def_id.id,
-        ) then {
-            return false;
-        };
-    };
-    return true;
-};
-
 // Resolve parameterized types in all global nodes.
 // Processes: function params, return types, struct fields, enum case params,
 // and given declaration methods.
@@ -91,12 +77,15 @@ public let resolve_types_in_global_node(mono: Monomorphizer, node: TypedDecl): T
         // Must resolve body types so no GenericStruct/GenericEnum reach CodeGen.
         .FunctionDecl(access, name, params, return_type, body, span, id) then {
             if mono.storage.resolved_function_body_ids.contains(id.def_id.id) then {
+                let final_body = mono.storage.context.take_concrete_function_body(
+                    id.def_id,
+                ) or else body;
                 return TypedDecl.FunctionDecl(
                     access,
                     name,
                     params,
                     return_type,
-                    body,
+                    final_body,
                     span,
                     id,
                 );
@@ -131,15 +120,13 @@ public let resolve_types_in_global_node(mono: Monomorphizer, node: TypedDecl): T
             mono.storage.expression_resolve_steps = 0;
             mono.storage.expression_resolve_limited = false;
             let resolved_body = resolve_types_in_expression(mono, source_body);
-            let mutable context = mono.storage.context;
-            context.set_concrete_function_body(id.def_id, resolved_body);
             mono.storage.resolved_function_body_ids.insert(id.def_id.id);
             TypedDecl.FunctionDecl(
                 access,
                 name,
                 resolved_params,
                 resolved_return,
-                make_zero_integer_literal_expr(resolved_return),
+                resolved_body,
                 span,
                 id,
             )
@@ -212,12 +199,8 @@ public let resolve_types_in_global_node(mono: Monomorphizer, node: TypedDecl): T
                     mono.storage.expression_resolve_steps = 0;
                     mono.storage.expression_resolve_limited = false;
                     let resolved = resolve_types_in_expression(mono, concrete);
-                    let mutable context = mono.storage.context;
-                    context.set_concrete_function_body(id.def_id, resolved);
                     mono.storage.resolved_function_body_ids.insert(id.def_id.id);
-                    Option[TypedExpr].Some(
-                        make_zero_integer_literal_expr(resolved_return),
-                    )
+                    Option[TypedExpr].Some(resolved)
                 },
                 .None() then Option[TypedExpr].None(),
             };
@@ -312,9 +295,6 @@ public let resolve_types_in_global_node(mono: Monomorphizer, node: TypedDecl): T
         },
         // GivenDecl: resolve method param types, return types, and bodies.
         .GivenDecl(target_type, members, span) then {
-            if mono_all_given_member_bodies_resolved(mono, members) then {
-                return TypedDecl.GivenDecl(target_type, members, span);
-            };
             let resolved_target = resolve_parameterized_type(mono, target_type);
             let mutable resolved_members = List[TypedGivenMember].new();
             for m_ref in members then {
@@ -348,41 +328,40 @@ public let resolve_types_in_global_node(mono: Monomorphizer, node: TypedDecl): T
                     ),
                 );
                 if mono.storage.resolved_given_member_body_ids.contains(m_ref.def_id.id) then {
+                    let final_body = when mono.storage.context.take_concrete_given_member_body(
+                        m_ref.def_id,
+                    ) in {
+                        .Some(existing_body) then Option[TypedExpr].Some(existing_body),
+                        .None() then m_ref.body,
+                    };
                     resolved_members.push(
                         TypedGivenMember(
                             m_ref.def_id,
                             m_ref.name,
                             resolved_params,
                             resolved_return,
-                            Option[TypedExpr].None(),
+                            final_body,
                             m_ref.trait_method_def_id,
                         ),
                     );
                     continue;
                 };
 
-                let source_body = when m_ref.body in {
-                    .Some(body) then {
-                        Option[TypedExpr].Some(body)
-                    },
-                    .None() then when mono.storage.context.take_concrete_given_member_body(
-                        m_ref.def_id,
-                    ) in {
-                        .Some(existing_body) then Option[TypedExpr].Some(existing_body),
-                        .None() then Option[TypedExpr].None(),
-                    },
+                let source_body = when mono.storage.context.take_concrete_given_member_body(
+                    m_ref.def_id,
+                ) in {
+                    .Some(existing_body) then Option[TypedExpr].Some(existing_body),
+                    .None() then m_ref.body,
                 };
                 let resolved_body = when source_body in {
                     .Some(body) then {
                         mono.storage.expression_resolve_steps = 0;
                         mono.storage.expression_resolve_limited = false;
                         let body_result = resolve_types_in_expression(mono, body);
-                        let mutable context = mono.storage.context;
-                        context.set_concrete_given_member_body(m_ref.def_id, body_result);
                         mono.storage.resolved_given_member_body_ids.insert(
                             m_ref.def_id.id,
                         );
-                        Option[TypedExpr].None()
+                        Option[TypedExpr].Some(body_result)
                     },
                     .None() then Option[TypedExpr].None(),
                 };
@@ -401,16 +380,6 @@ public let resolve_types_in_global_node(mono: Monomorphizer, node: TypedDecl): T
         },
         // GivenTraitDecl: resolve method param types, return types, and bodies.
         .GivenTraitDecl(target_type, trait_name, trait_args, members, span, decl_trait_id) then {
-            if mono_all_given_member_bodies_resolved(mono, members) then {
-                return TypedDecl.GivenTraitDecl(
-                    target_type,
-                    trait_name,
-                    trait_args,
-                    members,
-                    span,
-                    decl_trait_id,
-                );
-            };
             let resolved_target = resolve_parameterized_type(mono, target_type);
             let mutable resolved_trait_args = List[Type].new();
             for trait_arg in trait_args then {
@@ -448,40 +417,39 @@ public let resolve_types_in_global_node(mono: Monomorphizer, node: TypedDecl): T
                     ),
                 );
                 if mono.storage.resolved_given_member_body_ids.contains(m_ref.def_id.id) then {
+                    let final_body = when mono.storage.context.take_concrete_given_member_body(
+                        m_ref.def_id,
+                    ) in {
+                        .Some(existing_body) then Option[TypedExpr].Some(existing_body),
+                        .None() then m_ref.body,
+                    };
                     resolved_members.push(
                         TypedGivenMember(
                             m_ref.def_id,
                             m_ref.name,
                             resolved_params,
                             resolved_return,
-                            Option[TypedExpr].None(),
+                            final_body,
                             m_ref.trait_method_def_id,
                         ),
                     );
                     continue;
                 };
-                let source_body = when m_ref.body in {
-                    .Some(body) then {
-                        Option[TypedExpr].Some(body)
-                    },
-                    .None() then when mono.storage.context.take_concrete_given_member_body(
-                        m_ref.def_id,
-                    ) in {
-                        .Some(existing_body) then Option[TypedExpr].Some(existing_body),
-                        .None() then Option[TypedExpr].None(),
-                    },
+                let source_body = when mono.storage.context.take_concrete_given_member_body(
+                    m_ref.def_id,
+                ) in {
+                    .Some(existing_body) then Option[TypedExpr].Some(existing_body),
+                    .None() then m_ref.body,
                 };
                 let resolved_body = when source_body in {
                     .Some(body) then {
                         mono.storage.expression_resolve_steps = 0;
                         mono.storage.expression_resolve_limited = false;
                         let body_result = resolve_types_in_expression(mono, body);
-                        let mutable context = mono.storage.context;
-                        context.set_concrete_given_member_body(m_ref.def_id, body_result);
                         mono.storage.resolved_given_member_body_ids.insert(
                             m_ref.def_id.id,
                         );
-                        Option[TypedExpr].None()
+                        Option[TypedExpr].Some(body_result)
                     },
                     .None() then Option[TypedExpr].None(),
                 };
@@ -507,9 +475,6 @@ public let resolve_types_in_global_node(mono: Monomorphizer, node: TypedDecl): T
         },
         // IntrinsicGivenDecl: resolve method param types, return types, and bodies.
         .IntrinsicGivenDecl(target_type, members, span) then {
-            if mono_all_given_member_bodies_resolved(mono, members) then {
-                return TypedDecl.IntrinsicGivenDecl(target_type, members, span);
-            };
             let resolved_target = resolve_parameterized_type(mono, target_type);
             let mutable resolved_members = List[TypedGivenMember].new();
             for m_ref in members then {
@@ -543,40 +508,39 @@ public let resolve_types_in_global_node(mono: Monomorphizer, node: TypedDecl): T
                     ),
                 );
                 if mono.storage.resolved_given_member_body_ids.contains(m_ref.def_id.id) then {
+                    let final_body = when mono.storage.context.take_concrete_given_member_body(
+                        m_ref.def_id,
+                    ) in {
+                        .Some(existing_body) then Option[TypedExpr].Some(existing_body),
+                        .None() then m_ref.body,
+                    };
                     resolved_members.push(
                         TypedGivenMember(
                             m_ref.def_id,
                             m_ref.name,
                             resolved_params,
                             resolved_return,
-                            Option[TypedExpr].None(),
+                            final_body,
                             m_ref.trait_method_def_id,
                         ),
                     );
                     continue;
                 };
-                let source_body = when m_ref.body in {
-                    .Some(body) then {
-                        Option[TypedExpr].Some(body)
-                    },
-                    .None() then when mono.storage.context.take_concrete_given_member_body(
-                        m_ref.def_id,
-                    ) in {
-                        .Some(existing_body) then Option[TypedExpr].Some(existing_body),
-                        .None() then Option[TypedExpr].None(),
-                    },
+                let source_body = when mono.storage.context.take_concrete_given_member_body(
+                    m_ref.def_id,
+                ) in {
+                    .Some(existing_body) then Option[TypedExpr].Some(existing_body),
+                    .None() then m_ref.body,
                 };
                 let resolved_body = when source_body in {
                     .Some(body) then {
                         mono.storage.expression_resolve_steps = 0;
                         mono.storage.expression_resolve_limited = false;
                         let body_result = resolve_types_in_expression(mono, body);
-                        let mutable context = mono.storage.context;
-                        context.set_concrete_given_member_body(m_ref.def_id, body_result);
                         mono.storage.resolved_given_member_body_ids.insert(
                             m_ref.def_id.id,
                         );
-                        Option[TypedExpr].None()
+                        Option[TypedExpr].Some(body_result)
                     },
                     .None() then Option[TypedExpr].None(),
                 };
@@ -601,19 +565,15 @@ public let resolve_types_in_global_node(mono: Monomorphizer, node: TypedDecl): T
         .LetDecl(access, name, is_mutable, decl_type, initializer, span, id) then {
             let mutable resolved_type = resolve_parameterized_type(mono, decl_type);
             if mono.storage.resolved_global_initializer_ids.contains(id.def_id.id) then {
+                let final_initializer = mono.storage.context.take_concrete_global_initializer(
+                    id.def_id,
+                ) or else initializer;
                 return TypedDecl.LetDecl(
                     access,
                     name,
                     is_mutable,
                     resolved_type,
-                    TypedExpr(
-                        TypedExprKind.Block(
-                            List[TypedStatement].new(),
-                            Option[TypedExpr].None(),
-                        ),
-                        resolved_type,
-                        unknown_span(),
-                    ),
+                    final_initializer,
                     span,
                     id,
                 );
@@ -626,21 +586,12 @@ public let resolve_types_in_global_node(mono: Monomorphizer, node: TypedDecl): T
                 mono,
                 source_initializer,
             );
-            let mutable context = mono.storage.context;
-            context.set_concrete_global_initializer(id.def_id, resolved_initializer);
             TypedDecl.LetDecl(
                 access,
                 name,
                 is_mutable,
                 resolved_type,
-                TypedExpr(
-                    TypedExprKind.Block(
-                        List[TypedStatement].new(),
-                        Option[TypedExpr].None(),
-                    ),
-                    resolved_type,
-                    unknown_span(),
-                ),
+                resolved_initializer,
                 span,
                 id,
             )

@@ -281,71 +281,15 @@ given CodeGen {
         };
     };
 
-    concrete_struct_fields_from_def(self, def_id: DefId): Option[List[TypedField]] = {
-        when self.concrete_struct_fields_from_program(def_id) in {
-            .Some(fields) then {
-                return Option[List[TypedField]].Some(fields);
-            },
-            .None() then {},
-        };
-        return when self.context.get_struct_fields(def_id) in {
-            .Some(fields) then {
-                let mutable typed_fields = List[TypedField].new();
-                for field in fields then {
-                    if self.type_mentions_unresolved_generic(field.field_type) then {
-                        return Option[List[TypedField]].None();
-                    };
-                    typed_fields.push(
-                        TypedField(
-                            field.access,
-                            field.name,
-                            field.is_mutable,
-                            field.field_type,
-                            field.named,
-                            field.default_value,
-                        ),
-                    );
-                };
-                Option[List[TypedField]].Some(typed_fields)
-            },
-            .None() then Option[List[TypedField]].None(),
-        };
+    concrete_struct_fields_from_def(self, def_id: DefId): Option[List[MIRStructField]] = {
+        return self.concrete_struct_fields_from_program(def_id);
     };
 
-    concrete_enum_cases_from_def(self, def_id: DefId): Option[List[TypedEnumCase]] = {
-        when self.concrete_enum_cases_from_program(def_id) in {
-            .Some(cases) then {
-                return Option[List[TypedEnumCase]].Some(cases);
-            },
-            .None() then {},
-        };
-        return when self.context.get_enum_cases(def_id) in {
-            .Some(cases) then {
-                let mutable typed_cases = List[TypedEnumCase].new();
-                for case_info in cases then {
-                    let mutable typed_fields = List[TypedEnumCaseField].new();
-                    for param in case_info.params then {
-                        if self.type_mentions_unresolved_generic(param.param_type) then {
-                            return Option[List[TypedEnumCase]].None();
-                        };
-                        typed_fields.push(
-                            TypedEnumCaseField(
-                                param.name,
-                                param.param_type,
-                                param.named,
-                                param.default_value,
-                            ),
-                        );
-                    };
-                    typed_cases.push(TypedEnumCase(case_info.name, typed_fields));
-                };
-                Option[List[TypedEnumCase]].Some(typed_cases)
-            },
-            .None() then Option[List[TypedEnumCase]].None(),
-        };
+    concrete_enum_cases_from_def(self, def_id: DefId): Option[List[MIREnumCase]] = {
+        return self.concrete_enum_cases_from_program(def_id);
     };
 
-    struct_fields_contain_generic(self, fields: List[TypedField]): Bool = {
+    struct_fields_contain_generic(self, fields: List[MIRStructField]): Bool = {
         for field in fields then {
             if self.type_mentions_unresolved_generic(field.field_type) then {
                 return true;
@@ -354,7 +298,7 @@ given CodeGen {
         return false;
     };
 
-    enum_cases_contain_generic(self, cases: List[TypedEnumCase]): Bool = {
+    enum_cases_contain_generic(self, cases: List[MIREnumCase]): Bool = {
         for case_info in cases then {
             for field in case_info.fields then {
                 if self.type_mentions_unresolved_generic(field.field_type) then {
@@ -428,7 +372,7 @@ given CodeGen {
     append_managed_struct_payload_drop_function(
         self,
         name: String,
-        fields: List[TypedField],
+        fields: List[MIRStructField],
     ): Void = {
         let payload_name = "__koral_payload_\(name)";
         self.buffer.push_string(
@@ -460,7 +404,7 @@ given CodeGen {
     append_managed_enum_payload_drop_function(
         self,
         name: String,
-        cases: List[TypedEnumCase],
+        cases: List[MIREnumCase],
     ): Void = {
         let payload_name = "__koral_payload_\(name)";
         self.buffer.push_string(
@@ -517,7 +461,7 @@ given CodeGen {
     generate_managed_type_declaration(
         self,
         name: String,
-        fields: List[TypedField],
+        fields: List[MIRStructField],
         is_locked: Bool,
         nonatomic: Bool,
     ): Void = {
@@ -549,7 +493,7 @@ given CodeGen {
     generate_managed_enum_declaration(
         self,
         name: String,
-        cases: List[TypedEnumCase],
+        cases: List[MIREnumCase],
         nonatomic: Bool,
     ): Void = {
         let payload_name = "__koral_payload_\(name)";
@@ -598,7 +542,7 @@ given CodeGen {
     public generate_type_declaration(
         self,
         name: String,
-        fields: List[TypedField],
+        fields: List[MIRStructField],
         managed: Bool,
         is_locked: Bool,
         nonatomic: Bool,
@@ -679,7 +623,7 @@ given CodeGen {
     public generate_enum_declaration(
         self,
         name: String,
-        cases: List[TypedEnumCase],
+        cases: List[MIREnumCase],
         managed: Bool,
         nonatomic: Bool,
     ): Void = {
@@ -752,7 +696,7 @@ given CodeGen {
             let case_c_name = self.sanitize_codegen_identifier(case_info.name);
             self.add_indent();
             self.buffer.push_string("case \(case_index): // \(case_info.name)\n");
-            let mutable non_void_fields = List[TypedEnumCaseField].new();
+            let mutable non_void_fields = List[MIREnumCaseField].new();
             for f in case_info.fields then {
                 when f.field_type in {
                     .VoidType() then {},
@@ -833,7 +777,7 @@ given CodeGen {
             let case_c_name = self.sanitize_codegen_identifier(case_info.name);
             self.add_indent();
             self.buffer.push_string("case \(case_index): // \(case_info.name)\n");
-            let mutable non_void_fields = List[TypedEnumCaseField].new();
+            let mutable non_void_fields = List[MIREnumCaseField].new();
             for f in case_info.fields then {
                 when f.field_type in {
                     .VoidType() then {},
@@ -869,7 +813,7 @@ given CodeGen {
     public generate_foreign_struct_declaration(
         self,
         name: String,
-        fields: List[TypedField],
+        fields: List[MIRStructField],
     ): Void = {
         self.buffer.push_string("struct \(name) {\n");
         self.push_indent_level();
@@ -1223,32 +1167,6 @@ given CodeGen {
         };
     };
 
-    /// 判断给定名称是否为 foreign 类型（Opaque kind）
-    is_foreign_type(self, name: String): Bool = {
-        when self.find_def_id_by_name(name) in {
-            .Some(def_id) then {
-                when self.context.get_kind(def_id) in {
-                    .Some(kind) then {
-                        return when kind in {
-                            .TypeDef(type_kind) then {
-                                when type_kind in {
-                                    .Opaque() then true,
-                                    _ then false,
-                                }
-                            },
-                            _ then false,
-                        };
-                    },
-                    .None() then {
-                        return false;
-                    },
-                };
-            },
-            .None() then {
-                return false;
-            },
-        };
-    };
 };
 
 /// 对字符串列表进行字典序排序

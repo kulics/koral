@@ -28,6 +28,8 @@ public type mutable MIRProgram(
     protected globals: List[MIRGlobal],
     protected mutable functions: List[MIRFunction],
     protected context: CompilerContext,
+    protected type_layout_def_ids: Dict[String, DefId],
+    protected mutable type_needs_drop_cache: Dict[Type, Bool],
     protected static_method_lookup: Dict[MethodInstanceKey, DefId],
     // Spelling -> declaration. This is the NAME RESOLUTION table and is the only
     // place a trait name decides anything.
@@ -63,6 +65,26 @@ public let trait_decl_index(
 };
 
 given MIRProgram {
+    public concrete_type_layout_def_id(self, t: Type): Option[DefId] = {
+        when self.type_layout_def_ids.get("stable|\(stable_type_key(t))") in {
+            .Some(def_id) then return Option[DefId].Some(def_id),
+            .None() then {},
+        };
+        return self.type_layout_def_ids.get(
+            "layout|\(self.context.get_layout_key(t))",
+        );
+    };
+
+    public type_requires_drop(self, t: Type): Bool = {
+        when self.type_needs_drop_cache.get(t) in {
+            .Some(result) then return result,
+            .None() then {},
+        };
+        let result = mir_type_needs_drop(self.context, t);
+        self.type_needs_drop_cache.insert(t, result);
+        return result;
+    };
+
     /// The trait declared at `def_id`. Identity lookup -- the spelling is never
     /// consulted. Mirrors `GenericTemplateRegistry.lookup_trait_by_def_id`.
     public trait_by_def_id(self, def_id: DefId): Option[TraitDeclInfo] = {
@@ -94,6 +116,32 @@ public type MIRFunctionWorkItem(
     protected return_type: Type,
     protected kind: MIRFunctionKind,
     protected body: TypedExpr,
+);
+
+public type MIRParameter(
+    protected name: String,
+    protected is_mutable: Bool,
+    protected param_type: Type,
+    protected named: Bool,
+);
+
+public type MIRStructField(
+    protected access: AccessModifier,
+    protected name: String,
+    protected is_mutable: Bool,
+    protected field_type: Type,
+    protected named: Bool,
+);
+
+public type MIREnumCaseField(
+    protected name: String,
+    protected field_type: Type,
+    protected named: Bool,
+);
+
+public type MIREnumCase(
+    protected name: String,
+    protected fields: List[MIREnumCaseField],
 );
 
 public type MIRFunctionKind {
@@ -140,6 +188,7 @@ given MIRTraitVTable {
 
 public type MIRTraitVTableMethod(
     protected trait_method_def_id: DefId,
+    protected implementation_def_id: DefId,
     protected name: String,
     protected return_type: Option[Type],
     protected parameters: List[MIRTraitVTableParameter],
@@ -149,17 +198,22 @@ public type MIRTraitVTableMethod(
 public type MIRTraitVTableParameter(protected name: String, protected param_type: Option[Type], protected is_self: Bool);
 
 public type MIRGlobal {
-    ForeignFunction(identifier: Symbol, params: List[TypedParam], return_type: Type, is_definition: Bool),
+    ForeignFunction(identifier: Symbol, params: List[MIRParameter], return_type: Type, is_definition: Bool),
     ForeignType(identifier: Symbol),
-    ForeignStruct(identifier: Symbol, fields: List[TypedField]),
-    ForeignGlobalVariable(identifier: Symbol, is_mutable: Bool, decl_type: Type, initializer: Option[TypedExpr]),
+    ForeignStruct(identifier: Symbol, fields: List[MIRStructField]),
+    ForeignGlobalVariable(identifier: Symbol, is_mutable: Bool, decl_type: Type, initializer: Option[MIRForeignInitializer]),
     GlobalVariable(identifier: Symbol, initializer_function: Symbol, is_mutable: Bool, decl_type: Type),
-    StructDeclaration(identifier: Symbol, fields: List[TypedField]),
-    EnumDeclaration(identifier: Symbol, cases: List[TypedEnumCase]),
-    Function(identifier: Symbol, params: List[TypedParam], return_type: Type, kind: MIRFunctionKind),
+    StructDeclaration(identifier: Symbol, fields: List[MIRStructField]),
+    EnumDeclaration(identifier: Symbol, cases: List[MIREnumCase]),
+    Function(identifier: Symbol, params: List[MIRParameter], return_type: Type, kind: MIRFunctionKind),
     Given(target_type: Type, trait_name: Option[String], trait_type_args: List[Type], methods: List[Symbol], trait_def_id: Option[DefId]),
     TraitVTable(vtable: MIRTraitVTable),
     TemplatePlaceholder(name: String),
+};
+
+public type MIRForeignInitializer {
+    Constant(value: MIRConstant),
+    NullPointer(),
 };
 
 /// 视图返回（种子 `mirResultBorrowsArguments` 的镜像）：结果是裸指针/借用
@@ -225,7 +279,7 @@ public let empty_mir_ownership_plan(): MIRFunctionOwnershipPlan = {
 
 public type MIRFunction(
     protected identifier: Symbol,
-    protected params: List[TypedParam],
+    protected params: List[MIRParameter],
     protected return_type: Type,
     protected kind: MIRFunctionKind,
     protected entry_block: MIRBlockID,
@@ -442,6 +496,8 @@ public type MIRTraitMethodCall(
     protected trait_type_args: List[Type],
     protected method_name: String,
     protected method_index: Int,
+    protected vtable_slot_names: List[String],
+    protected signature_param_types: List[Type],
     protected arguments: List[MIRValue],
     protected argument_ownerships: List[MIROwnershipUse],
     protected result_type: Type,

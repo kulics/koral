@@ -27,9 +27,9 @@ using "./codegen_generate.koral";
 
 /// 类型声明的轻量包装，用于依赖排序后的类型定义生成
 type TypeDeclaration {
-    Structure(name: String, decl_type: Type, fields: List[TypedField], managed: Bool),
-    Enum(name: String, decl_type: Type, cases: List[TypedEnumCase], managed: Bool),
-    ForeignStructure(name: String, decl_type: Type, fields: List[TypedField]),
+    Structure(name: String, decl_type: Type, fields: List[MIRStructField], managed: Bool),
+    Enum(name: String, decl_type: Type, cases: List[MIREnumCase], managed: Bool),
+    ForeignStructure(name: String, decl_type: Type, fields: List[MIRStructField]),
 };
 
 given TypeDeclaration {
@@ -82,9 +82,6 @@ public type mutable CodeGen(
     // Vtable 追踪
     protected mutable generated_vtable_instances: Set[String],
 
-    // 当前正在生成的函数 owner 类型，用于在 codegen 中精确解析同 owner 方法调用
-    protected mutable current_function_owner_type: Option[Type],
-
     // 已输出函数实现名（避免同名函数重复定义）
     protected mutable emitted_function_names: Set[String],
 
@@ -95,7 +92,6 @@ public type mutable CodeGen(
     protected mutable c_type_name_cache: Dict[String, String],
     protected mutable concretized_codegen_type_cache: Dict[Type, Type],
     protected mutable contains_generic_type_cache: Dict[Type, Bool],
-    protected mutable needs_drop_cache: Dict[Type, Bool],
     protected mutable managed_nominal_layout_cache: Dict[Type, Bool],
 
     // 预热后的 callable 名缓存，降低 MIR emit 热路径中的方法名拼接成本
@@ -103,11 +99,6 @@ public type mutable CodeGen(
     protected mutable c_identifier_by_def_id_cache: Dict[UInt, String],
 
     // 预热后的方法 owner 类型缓存，降低 callable_c_name/current-owner 热路径中的全局扫描成本
-    protected mutable method_owner_type_cache: Dict[UInt, Type],
-    protected mutable method_owner_type_missing: Set[UInt],
-
-    // 跨 emitter 复用的 owner-sensitive callable 名缓存
-    protected mutable current_owner_callable_c_name_cache: Dict[String, String],
 
     // ── DefId 反查索引 ────────────────────────────────────────────────────
     // codegen 里多处需要「给定 DefId 找回 globals 里的声明」。原先每次调用都全量
@@ -116,8 +107,8 @@ public type mutable CodeGen(
     protected mutable foreign_function_def_ids: Set[UInt],
     protected mutable foreign_global_var_def_ids: Set[UInt],
     protected mutable foreign_type_def_ids: Set[UInt],
-    protected mutable struct_fields_by_def_id: Dict[UInt, List[TypedField]],
-    protected mutable enum_cases_by_def_id: Dict[UInt, List[TypedEnumCase]],
+    protected mutable struct_fields_by_def_id: Dict[UInt, List[MIRStructField]],
+    protected mutable enum_cases_by_def_id: Dict[UInt, List[MIREnumCase]],
 
     // ── Drop glue thunk ─────────────────────────────────────────────────────
     // 头里不存析构函数之后，`__koral_release_value` 的 dtor 参数要按内层类型
@@ -128,11 +119,6 @@ public type mutable CodeGen(
     protected mutable drop_thunk_names: Dict[String, String],
     protected mutable guarded_drop_dtor_defs: List[String],
     protected mutable guarded_drop_dtor_names: Dict[String, String],
-
-    // DefId 名字倒排索引：def_ids_named 原先每个查询全扫 1..<next_def_id
-    // （自举约 9.7 万个 DefId × Dict 查询 + 字符串比较），是 codegen/MIR 的
-    // 热点。预热一次、按名 O(1)，返回顺序与原升序扫描一致。
-    protected mutable def_ids_by_name: Dict[String, List[UInt]],
 
     // ── 用户 drop 方法反查索引 ────────────────────────────────────────────
     // user_defined_drop_for_type_name 原先每次查询扫 4 遍全表（globals×2 +
@@ -213,8 +199,6 @@ given CodeGen {
             0,
             // generated_vtable_instances
             Set[String].new(),
-            // current_function_owner_type
-            Option[Type].None(),
             // emitted_function_names
             Set[String].new(),
             // nested_function_definitions
@@ -225,20 +209,12 @@ given CodeGen {
             Dict[Type, Type].new(),
             // contains_generic_type_cache
             Dict[Type, Bool].new(),
-            // needs_drop_cache
-            Dict[Type, Bool].new(),
             // managed_nominal_layout_cache
             Dict[Type, Bool].new(),
             // callable_c_name_cache
             Dict[UInt, String].new(),
             // c_identifier_by_def_id_cache
             Dict[UInt, String].new(),
-            // method_owner_type_cache
-            Dict[UInt, Type].new(),
-            // method_owner_type_missing
-            Set[UInt].new(),
-            // current_owner_callable_c_name_cache
-            Dict[String, String].new(),
             // foreign_function_def_ids
             Set[UInt].new(),
             // foreign_global_var_def_ids
@@ -246,9 +222,9 @@ given CodeGen {
             // foreign_type_def_ids
             Set[UInt].new(),
             // struct_fields_by_def_id
-            Dict[UInt, List[TypedField]].new(),
+            Dict[UInt, List[MIRStructField]].new(),
             // enum_cases_by_def_id
-            Dict[UInt, List[TypedEnumCase]].new(),
+            Dict[UInt, List[MIREnumCase]].new(),
             // drop_thunk_defs
             List[String].new(),
             // drop_thunk_names
@@ -257,8 +233,7 @@ given CodeGen {
             List[String].new(),
             // guarded_drop_dtor_names
             Dict[String, String].new(),
-            // def_ids_by_name
-            Dict[String, List[UInt]].new(),
+
             // user_drop_fn_by_type_name
             Dict[String, String].new(),
         );
@@ -392,7 +367,9 @@ given CodeGen {
             key.push_string(template_name);
             if not arg_keys.is_empty() then {
                 key.push_byte('_');
-                key.push_string(arg_keys.join_to_string("_"));
+                key.push_string(
+                    self.context.joined_layout_argument_keys(arg_keys),
+                );
             };
             key.push_string("_d");
             key.push_string(template_def_id.id.to_string());
@@ -417,7 +394,9 @@ given CodeGen {
                         key.push_string(mapped_template_name);
                         if not arg_keys.is_empty() then {
                             key.push_byte('_');
-                            key.push_string(arg_keys.join_to_string("_"));
+                            key.push_string(
+                                self.context.joined_layout_argument_keys(arg_keys),
+                            );
                         };
                         if mapped_template_def_id.is_valid() then {
                             key.push_string("_d");
@@ -445,7 +424,9 @@ given CodeGen {
             key.push_string(template_name);
             if not arg_keys.is_empty() then {
                 key.push_byte('_');
-                key.push_string(arg_keys.join_to_string("_"));
+                key.push_string(
+                    self.context.joined_layout_argument_keys(arg_keys),
+                );
             };
             let template_def_id = self.context.get_template_def_id(def_id);
             if template_def_id.is_valid() then {
@@ -578,47 +559,6 @@ given CodeGen {
                 )
             },
             _ then t,
-        };
-    };
-
-    trait_object_type_from_name(self, trait_name: String): Type = {
-        let mutable trait_type_args = List[Type].new();
-        let mutable trait_def_id = def_id_invalid();
-        // By spelling: the unqualified key first (a real empty-path symbol),
-        // then the name index (`bare_symbol_key`) -- the two key spaces are
-        // separate so neither clobbers the other.
-        let info_opt = when self.program.traits.get(trait_name) in {
-            .Some(info) then Option[TraitDeclInfo].Some(info),
-            .None() then self.program.traits.get(bare_symbol_key(trait_name)),
-        };
-        when info_opt in {
-            .Some(info) then {
-                trait_def_id = info.def_id;
-                for type_param in info.type_params then {
-                    trait_type_args.push(Type.GenericParameter(type_param.name));
-                };
-            },
-            .None() then {},
-        };
-        return Type.TraitObject(trait_def_id, trait_type_args, false);
-    };
-
-    trait_name_of_trait_type(self, trait_type: Type): String = {
-        return when trait_type in {
-            .ReferenceType(inner_ref) then self.trait_name_of_trait_type(inner_ref),
-            .MutableReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref) or .MutableBorrowedReferenceType(inner_ref) then self.trait_name_of_trait_type(
-                inner_ref,
-            ),
-            .WeakReferenceType(inner_ref) then self.trait_name_of_trait_type(inner_ref),
-            .MutableWeakReferenceType(inner_ref) then self.trait_name_of_trait_type(
-                inner_ref,
-            ),
-            // Display only: the trait's spelling, read from its declaration.
-            // Display only: the trait's spelling, read from its declaration.
-            .TraitObject(trait_def_id, _, _) then self.context.get_name(trait_def_id) or else def_id_spelling(
-                trait_def_id,
-            ),
-            _ then self.context.type_display_name(trait_type),
         };
     };
 
@@ -797,104 +737,18 @@ given CodeGen {
         return bindings;
     };
 
-    method_receiver_bindings(
-        self,
-        method_def_id: DefId,
-        concrete_receiver_type: Type,
-        fn_type: Type,
-    ): Dict[String, Type] = {
-        let from_owner = when self.method_owner_type(method_def_id) in {
-            .Some(target_type) then self.build_receiver_bindings(
-                target_type,
-                concrete_receiver_type,
-            ),
-            .None() then Dict[String, Type].new(),
-        };
-        if not from_owner.is_empty() then {
-            return from_owner;
-        };
-        // The DefId may be the trait REQUIREMENT's (rustc's `trait_item_def_id`),
-        // whose owner is the trait rather than the receiver's declaration. Then
-        // the owner-shape match finds no type arguments and the receiver stays
-        // in declaration form (`Box[T]` instead of `Box[Int]`). Bind against the
-        // declared self parameter instead.
-        return when self.function_type_param_type(fn_type, 0) in {
-            .Some(self_param) then self.build_receiver_bindings(
-                self_param,
-                concrete_receiver_type,
-            ),
-            .None() then from_owner,
-        };
-    };
-
-    bind_function_type(self, fn_type: Type, receiver_bindings: Dict[String, Type]): Type = {
-        return when fn_type in {
-            .FunctionType(fn_params, return_type_ref, _) then {
-                let mutable bound_param_types = List[Type].new();
-                for entry in fn_params then {
-                    bound_param_types.push(
-                        self.apply_codegen_type_bindings(
-                            entry.param_type,
-                            receiver_bindings,
-                        ),
-                    );
-                };
-                let mutable bound_return_type = self.apply_codegen_type_bindings(
-                    return_type_ref,
-                    receiver_bindings,
-                );
-                make_function_type(bound_param_types, bound_return_type)
-            },
-            .ForeignFunctionType(fn_params, return_type_ref) then {
-                let mutable bound_param_types = List[Type].new();
-                for entry in fn_params then {
-                    bound_param_types.push(
-                        self.apply_codegen_type_bindings(
-                            entry.param_type,
-                            receiver_bindings,
-                        ),
-                    );
-                };
-                let mutable bound_return_type = self.apply_codegen_type_bindings(
-                    return_type_ref,
-                    receiver_bindings,
-                );
-                Type.ForeignFunctionType(
-                    types_to_param_entries(bound_param_types),
-                    bound_return_type,
-                )
-            },
-            _ then fn_type,
-        };
-    };
-
-    bind_method_function_type(
-        self,
-        method_def_id: DefId,
-        concrete_receiver_type: Type,
-        fn_type: Type,
-    ): Type = {
-        let receiver_bindings = self.method_receiver_bindings(
-            method_def_id,
-            concrete_receiver_type,
-            fn_type,
-        );
-        return self.bind_function_type(fn_type, receiver_bindings);
-    };
-
     function_type_param_count(self, fn_type: Type): Int = {
         return when fn_type in {
-            .FunctionType(fn_params, _, _) or .ForeignFunctionType(fn_params, _) then fn_params.count(
-            ),
+            .FunctionType(fn_params, _, _) or .ForeignFunctionType(fn_params, _) then fn_params.count(),
             _ then 0,
         };
     };
 
     function_type_param_type(self, fn_type: Type, index: Int): Option[Type] = {
         return when fn_type in {
-            .FunctionType(fn_params, _, _) or .ForeignFunctionType(fn_params, _) then if index < fn_params.count(
-            ) then Option[Type].Some((fn_params[index]).param_type)
-            else Option[Type].None(),
+            .FunctionType(fn_params, _, _) or .ForeignFunctionType(fn_params, _) then if index < fn_params.count()
+                then Option[Type].Some((fn_params[index]).param_type)
+                else Option[Type].None(),
             _ then Option[Type].None(),
         };
     };
@@ -906,13 +760,7 @@ given CodeGen {
         };
     };
 
-    mir_function_return_type(self, function: MIRFunction): Type = {
-        return function.return_type;
-    };
-
-    function_param_specs(self, def_id: DefId): List[FunctionParamSpec] = {
-        return self.context.get_param_specs(def_id) or else List[FunctionParamSpec].new();
-    };
+    mir_function_return_type(self, function: MIRFunction): Type = function.return_type;
 
     requested_or_symbol_result_type(
         self,
@@ -953,170 +801,6 @@ given CodeGen {
         return Option[Symbol].Some(Symbol(def_id, result_type, SymbolKind.Function()));
     };
 
-    bound_concrete_method_symbol(
-        self,
-        def_id: DefId,
-        receiver_type: Type,
-        requested_result_type: Type,
-    ): Option[Symbol] = {
-        let mutable concrete_receiver_type = self.concretize_codegen_type(receiver_type);
-        let mutable bound_result_type = when self.context.get_function_type(def_id) in {
-            .Some(function_type) then self.function_type_return_type(
-                self.bind_method_function_type(
-                    def_id,
-                    concrete_receiver_type,
-                    function_type,
-                ),
-            ),
-            .None() then requested_result_type,
-        };
-        return self.concrete_callable_symbol(def_id, bound_result_type);
-    };
-
-    /// The `method_name` that `concrete_type` gets from the trait declared at
-    /// `trait_def_id`.
-    ///
-    /// The conformance is identified by its trait's DECLARATION. A spelling
-    /// would conflate two same-named traits from different modules, which are
-    /// different traits and supply different methods.
-    lookup_trait_method_def_id(
-        self,
-        concrete_type: Type,
-        trait_def_id: DefId,
-        method_name: String,
-    ): Option[DefId] = {
-        let mutable concrete_receiver_type = self.concretize_codegen_type(concrete_type);
-        let receiver_key = self.receiver_owner(concrete_receiver_type);
-        for entry in self.program.callables_named(method_name) then {
-            let def_id = entry.first;
-            let info = entry.second;
-            let owner_type = info.owner_type or else {
-                continue;
-            };
-            let owner_key = self.receiver_owner(
-                self.concretize_codegen_type(owner_type),
-            );
-            if owner_key != receiver_key then {
-                continue;
-            };
-            let conformance_def_id = info.trait_conformance_def_id or else {
-                continue;
-            };
-            if conformance_def_id == trait_def_id then {
-                return Option[DefId].Some(def_id);
-            };
-        };
-
-        for global in self.program.globals then {
-            when global in {
-                .Given(target_type, _, _, methods, given_trait_def_id) then {
-                    let given_id = given_trait_def_id or else {
-                        continue;
-                    };
-                    if given_id != trait_def_id then {
-                        continue;
-                    };
-                    if not self.owner_types_match(target_type, concrete_receiver_type) then {
-                        continue;
-                    };
-                    for method in methods then {
-                        let raw_method_name = self.context.symbol_name(method);
-                        let candidate_name = self.callable_logical_name(method.def_id);
-                        if raw_method_name == method_name or candidate_name == method_name then {
-                            return Option[DefId].Some(method.def_id);
-                        };
-                    };
-                },
-                _ then {},
-            };
-        };
-
-        // A method may be inherited from a parent trait. `ParentTraitConstraint`
-        // still carries only a spelling, so this is the one place a trait name
-        // has to be resolved -- once, here, to an identity.
-        return when self.program.trait_by_def_id(trait_def_id) in {
-            .Some(trait_info) then {
-                let mutable found = Option[DefId].None();
-                for parent_trait in trait_info.parent_traits then {
-                    let parent_def_id = parent_trait.def_id;
-                    if parent_def_id != def_id_invalid() then {
-                        found = self.lookup_trait_method_def_id(
-                            concrete_receiver_type,
-                            parent_def_id,
-                            method_name,
-                        );
-                    };
-                    if found is .Some(_) then {
-                        break;
-                    };
-                };
-                found
-            },
-            .None() then Option[DefId].None(),
-        };
-    };
-
-    lookup_trait_method_def_id_from_given_globals(
-        self,
-        concrete_type: Type,
-        trait_def_id: DefId,
-        method_name: String,
-    ): Option[DefId] = {
-        return self.lookup_trait_method_def_id_from_given_globals_with_args(
-            concrete_type,
-            trait_def_id,
-            List[Type].new(),
-            method_name,
-        );
-    };
-
-    /// Look up trait method from given globals with trait type args checking
-    lookup_trait_method_def_id_from_given_globals_with_args(
-        self,
-        concrete_type: Type,
-        trait_def_id: DefId,
-        trait_type_args: List[Type],
-        method_name: String,
-    ): Option[DefId] = {
-        let mutable concrete_receiver_type = self.concretize_codegen_type(concrete_type);
-        for global in self.program.globals then {
-            when global in {
-                .Given(target_type, _, given_trait_type_args, methods, given_trait_def_id) then {
-                    let given_id = given_trait_def_id or else {
-                        continue;
-                    };
-                    if given_id != trait_def_id then {
-                        continue;
-                    };
-                    // Check trait type args if provided
-                    if not trait_type_args.is_empty() then {
-                        if not self.trait_type_args_match(
-                            given_trait_type_args,
-                            trait_type_args,
-                        ) then {
-                            continue;
-                        };
-                    };
-                    if not self.owner_types_match(target_type, concrete_receiver_type) then {
-                        continue;
-                    };
-                    for method in methods then {
-                        let raw_method_name = self.context.symbol_name(method);
-                        let logical_method_name = self.callable_logical_name(
-                            method.def_id,
-                        );
-                        if raw_method_name == method_name or logical_method_name == method_name then {
-                            return Option[DefId].Some(method.def_id);
-                        };
-                    };
-                },
-                _ then {},
-            };
-        };
-        return Option[DefId].None();
-    };
-
-    /// Check if two lists of trait type args match
     trait_type_args_match(self, actual: List[Type], expected: List[Type]): Bool = {
         if actual.count() != expected.count() then {
             return false;
@@ -1207,127 +891,6 @@ given CodeGen {
     // trait call carries the trait METHOD's DefId (rustc's `trait_item_def_id`),
     // so the instance is tried under that identity too -- the same dual key
     // `extension_method_def_ids_by_identity` is registered with.
-    lookup_receiver_method_def_id(
-        self,
-        receiver_type: Type,
-        method_def_id: DefId,
-    ): Option[DefId] = {
-        let concrete_receiver_type = self.concretize_codegen_type(receiver_type);
-        let mutable lookup_def_ids = List[DefId].new();
-        if method_def_id.is_valid() then {
-            lookup_def_ids.push(method_def_id);
-            when self.program.receiver_method_dispatch.get(method_def_id) in {
-                .Some(info) then {
-                    when info.trait_method_def_id in {
-                        .Some(trait_item_def_id) then {
-                            if trait_item_def_id != method_def_id and not lookup_def_ids.contains(
-                                trait_item_def_id,
-                            ) then {
-                                lookup_def_ids.push(trait_item_def_id);
-                            };
-                        },
-                        .None() then {},
-                    };
-                },
-                .None() then {},
-            };
-        };
-        for lookup_def_id in lookup_def_ids then {
-            let concrete_key = make_receiver_method_identity_key_from_context(
-                self.context,
-                concrete_receiver_type,
-                lookup_def_id,
-            );
-            when self.program.static_method_lookup.get(concrete_key) in {
-                .Some(hit) then {
-                    return Option[DefId].Some(hit);
-                },
-                .None() then {},
-            };
-        };
-        return Option[DefId].None();
-    };
-
-    receiver_method_matches_lookup(self, def_id: DefId, receiver_type: Type): Bool = {
-        if self.program.receiver_method_dispatch.get(def_id) is .Some(_) then {
-            return true;
-        };
-
-        let mutable concrete_receiver_type = self.concretize_codegen_type(receiver_type);
-        let concrete_receiver_key = self.receiver_owner(concrete_receiver_type);
-        when self.method_owner_type(def_id) in {
-            .Some(owner_type) then {
-                let mutable concrete_owner_type = self.concretize_codegen_type(
-                    owner_type,
-                );
-                if self.receiver_owner(concrete_owner_type) == concrete_receiver_key then when self.context.get_function_type(
-                    def_id,
-                ) in {
-                    .Some(function_type) then {
-                        if self.function_type_param_count(function_type) > 0 then {
-                            return true;
-                        };
-                    },
-                    .None() then {},
-                };
-            },
-            .None() then {},
-        };
-
-        let receiver_base_type = when concrete_receiver_type in {
-            .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref) or .MutableBorrowedReferenceType(inner_ref) or .WeakReferenceType(inner_ref) or .MutableWeakReferenceType(inner_ref) then inner_ref,
-            _ then concrete_receiver_type,
-        };
-        let receiver_base_key = self.receiver_owner(receiver_base_type);
-
-        return when self.context.get_function_type(def_id) in {
-            .Some(function_type) then {
-                if self.function_type_param_count(function_type) == 0 then {
-                    return false;
-                };
-                let mutable receiver_param_type = self.function_type_param_type(
-                    function_type,
-                    0,
-                ) or else Type.Unknown();
-                let mutable concrete_param_type = self.concretize_codegen_type(
-                    receiver_param_type,
-                );
-                let param_base_type = when concrete_param_type in {
-                    .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref) or .MutableBorrowedReferenceType(inner_ref) or .WeakReferenceType(inner_ref) or .MutableWeakReferenceType(inner_ref) then inner_ref,
-                    _ then concrete_param_type,
-                };
-                self.receiver_owner(param_base_type) == receiver_base_key
-            },
-            .None() then false,
-        };
-    };
-
-    lookup_receiver_method_via_metadata(
-        self,
-        receiver_type: Type,
-        method_def_id: DefId,
-        requested_result_type: Type,
-    ): Option[Symbol] = {
-        let mutable concrete_receiver_type = self.concretize_codegen_type(receiver_type);
-        when self.lookup_receiver_method_def_id(concrete_receiver_type, method_def_id) in {
-            .Some(def_id) then {
-                if not self.receiver_method_matches_lookup(
-                    def_id,
-                    concrete_receiver_type,
-                ) then {
-                    return Option[Symbol].None();
-                };
-                return self.bound_concrete_method_symbol(
-                    def_id,
-                    concrete_receiver_type,
-                    requested_result_type,
-                );
-            },
-            .None() then {},
-        };
-        return Option[Symbol].None();
-    };
-
     enum_case_name_matches(self, pattern_case_name: String, enum_case_name: String): Bool = {
         if enum_case_name == pattern_case_name then {
             return true;
@@ -1350,42 +913,6 @@ given CodeGen {
             .None() then enum_case_name,
         };
         return enum_tail == pattern_tail;
-    };
-
-    def_ids_named(self, name: String): List[DefId] = {
-        if self.def_ids_by_name.is_empty() then {
-            for id in 1..<self.context.next_def_id() then {
-                let def_id = DefId(id);
-                when self.context.get_name(def_id) in {
-                    .Some(found_name) then {
-                        let mutable bucket = self.def_ids_by_name.get(found_name) or else List[UInt].new(
-                        );
-                        bucket.push(id);
-                        self.def_ids_by_name.insert(found_name, bucket);
-                    },
-                    .None() then {},
-                };
-            };
-        };
-        let mutable out = List[DefId].new();
-        for id in self.def_ids_by_name.get(name) or else List[UInt].new() then {
-            out.push(DefId(id));
-        };
-        return out;
-    };
-
-    type_def_ids_named(self, name: String): List[DefId] = {
-        let mutable out = List[DefId].new();
-        for def_id in self.def_ids_named(name) then {
-            when self.context.get_kind(def_id) in {
-                .Some(kind) then when kind in {
-                    .TypeDef(_) or .GenericTemplate(_) then out.push(def_id),
-                    _ then {},
-                },
-                .None() then {},
-            };
-        };
-        return out;
     };
 
     foreign_type_symbol_matches_def_id(self, symbol: Symbol, def_id: DefId): Bool = {
@@ -1415,91 +942,6 @@ given CodeGen {
         return self.program.concrete_callables_by_def_id.get(def_id);
     };
 
-    method_owner_type(self, method_def_id: DefId): Option[Type] = {
-        when self.concrete_callable_info(method_def_id) in {
-            .Some(info) then {
-                return info.owner_type;
-            },
-            .None() then {},
-        };
-        when self.method_owner_type_cache.get(method_def_id.id) in {
-            .Some(owner_type) then {
-                return Option[Type].Some(owner_type);
-            },
-            .None() then {},
-        };
-        if self.method_owner_type_missing.contains(method_def_id.id) then {
-            return Option[Type].None();
-        };
-
-        when self.context.get_function_type(method_def_id) in {
-            .Some(function_type) then {
-                when self.receiver_owner_type_from_function_type(function_type) in {
-                    .Some(owner_type) then {
-                        self.method_owner_type_cache.insert(method_def_id.id, owner_type);
-                        return Option[Type].Some(owner_type);
-                    },
-                    .None() then {},
-                };
-            },
-            .None() then {},
-        };
-
-        for global in self.program.globals then {
-            when global in {
-                .Given(target_type, _, _, methods, _) then {
-                    for method in methods then {
-                        if method.def_id.id == method_def_id.id then {
-                            self.method_owner_type_cache.insert(
-                                method_def_id.id,
-                                target_type,
-                            );
-                            return Option[Type].Some(target_type);
-                        };
-                    };
-                },
-                _ then {},
-            };
-        };
-        self.method_owner_type_missing.insert(method_def_id.id);
-        return Option[Type].None();
-    };
-
-    owner_base_lookup_key(self, t: Type): MethodOwner = {
-        let mutable concrete_type = self.normalize_vtable_receiver_type(
-            self.concretize_codegen_type(t),
-        );
-        let base_type = when concrete_type in {
-            .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref) or .MutableBorrowedReferenceType(inner_ref) or .WeakReferenceType(inner_ref) or .MutableWeakReferenceType(inner_ref) then inner_ref,
-            _ then concrete_type,
-        };
-        return self.receiver_owner(base_type);
-    };
-
-    current_owner_callable_c_name_cache_key(
-        self,
-        owner_type: Type,
-        symbol: Symbol,
-    ): String = {
-        return "\(self.receiver_owner(owner_type).display())|\(symbol.def_id.id.to_string())";
-    };
-
-    owner_types_match(self, lhs: Type, rhs: Type): Bool = {
-        let left_concrete = self.concretize_codegen_type(lhs);
-        let right_concrete = self.concretize_codegen_type(rhs);
-        if lhs == rhs or left_concrete == right_concrete then {
-            return true;
-        };
-        let left_exact = self.receiver_owner(left_concrete);
-        let right_exact = self.receiver_owner(right_concrete);
-        if left_exact == right_exact then {
-            return true;
-        };
-        return self.owner_base_lookup_key(left_concrete) == self.owner_base_lookup_key(
-            right_concrete,
-        );
-    };
-
     callable_logical_name(self, def_id: DefId): String = {
         return when self.program.receiver_method_dispatch.get(def_id) in {
             .Some(info) then info.method_name,
@@ -1515,169 +957,6 @@ given CodeGen {
             return true;
         };
         return symbol.symbol_type is .FunctionType(...) or symbol.symbol_type is .ForeignFunctionType(_, _);
-    };
-
-    should_use_current_owner_resolution(self, symbol: Symbol): Bool = {
-        if not self.symbol_is_function_like(symbol) then {
-            return false;
-        };
-        if self.current_function_owner_type is .None() then {
-            return false;
-        };
-        return when self.method_owner_type(symbol.def_id) in {
-            .Some(owner_type) then self.context.contains_generic_parameter(owner_type),
-            .None() then true,
-        };
-    };
-
-    extract_helper_method_name_from_symbol(self, symbol_name: String): Option[String] = {
-        let _ = self;
-        let body = if symbol_name.starts_with("ref_") then symbol_name.substring(4...)
-        else if symbol_name.starts_with("mutref_") then symbol_name.substring(7...)
-        else "";
-        if body.is_empty() then {
-            return Option[String].None();
-        };
-        let mutable markers = List[String].new();
-        markers.push("_R_");
-        markers.push("_T_");
-        markers.push("_K_");
-        markers.push("_V_");
-        markers.push("_E_");
-        markers.push("_U_");
-        for marker in markers then {
-            let index_opt = body.find_last(marker);
-            when index_opt in {
-                .Some(index) then {
-                    let start = index + marker.count();
-                    if start < body.count() then {
-                        return Option[String].Some(body.substring(start...));
-                    };
-                },
-                .None() then {},
-            };
-        };
-        return Option[String].None();
-    };
-
-    extract_template_prefixed_method_name(self, symbol_name: String): Option[String] = {
-        let _ = self;
-        if not symbol_name.contains("_") then {
-            return Option[String].None();
-        };
-        let mutable found_lower = false;
-        let mutable out = StringBuilder.new();
-        let mutable saw_prefix = false;
-        for segment in symbol_name.split("_") then {
-            if segment.is_empty() then {
-                continue;
-            };
-            let first = segment.to_runes()[0];
-            let is_lower = first >= 'a' and first <= 'z';
-            if not found_lower then {
-                if is_lower then {
-                    found_lower = true;
-                } else {
-                    saw_prefix = true;
-                    continue;
-                };
-            };
-            if not out.is_empty() then {
-                out.push_byte('_');
-            };
-            out.push_string(segment);
-        };
-        return if saw_prefix and found_lower and not out.is_empty() then Option[String].Some(
-            out.to_string(),
-        ) else Option[String].None();
-    };
-
-    // Which method does `symbol` name on the current function's owner?
-    // Answered by the symbol's DECLARATION identity alone. This used to
-    // re-derive the answer from a SPELLING: first the method name, then a
-    // mangled "helper" name, then a name-equality sweep over every global.
-    // Swift's codegen resolves by `methodDefId` and has none of that.
-    current_owner_method_symbol(self, symbol: Symbol): Option[Symbol] = {
-        if not self.symbol_is_function_like(symbol) then {
-            return Option[Symbol].None();
-        };
-        if not symbol.def_id.is_valid() then {
-            return Option[Symbol].None();
-        };
-        return when self.current_function_owner_type in {
-            .Some(owner_type) then self.lookup_receiver_method_via_metadata(
-                owner_type,
-                symbol.def_id,
-                Type.Unknown(),
-            ),
-            .None() then Option[Symbol].None(),
-        };
-    };
-
-    compute_callable_c_name_uncached(self, symbol: Symbol): String = {
-        let is_top_level_main = symbol.kind is .Function() and self.context.symbol_name(
-            symbol,
-        ) == "main" and self.method_owner_type(symbol.def_id) is .None();
-        if is_top_level_main then {
-            return "__koral_user_main";
-        };
-        return when self.concrete_callable_info(symbol.def_id) in {
-            .Some(info) then when self.c_identifier_opt(symbol.def_id) in {
-                // A `cname` -- whether written on the declaration or minted by the
-                // Monomorphizer -- is already a C symbol spelling. It must be used
-                // verbatim: re-escaping it escapes a name that already exists.
-                .Some(c_id) then c_id,
-                .None() then when self.context.get_name(symbol.def_id) in {
-                    .Some(name) then when info.owner_type in {
-                        .Some(owner_type) then {
-                            let sanitized_name = self.sanitize_codegen_identifier(name);
-                            let sanitized_logical = self.sanitize_codegen_identifier(
-                                info.logical_name,
-                            );
-                            if sanitized_name == sanitized_logical then {
-                                let owner_c_name = self.emitted_type_c_name_fallback(
-                                    owner_type,
-                                );
-                                return self.compose_method_c_name(
-                                    owner_c_name,
-                                    info.logical_name,
-                                );
-                            };
-                            sanitized_name
-                        },
-                        .None() then self.sanitize_codegen_identifier(name),
-                    },
-                    .None() then when info.owner_type in {
-                        .Some(owner_type) then {
-                            let owner_c_name = self.emitted_type_c_name_fallback(
-                                owner_type,
-                            );
-                            self.compose_method_c_name(owner_c_name, info.logical_name)
-                        },
-                        .None() then info.logical_name,
-                    },
-                },
-            },
-            .None() then when self.c_identifier_opt(symbol.def_id) in {
-                .Some(c_id) then c_id,
-                .None() then when self.method_owner_type(symbol.def_id) in {
-                    .Some(owner_type) then {
-                        let raw_method_name = self.context.symbol_name(symbol);
-                        let owner_c_name = self.emitted_type_c_name_fallback(owner_type);
-                        self.compose_method_c_name(owner_c_name, raw_method_name)
-                    },
-                    .None() then {
-                        when self.current_owner_method_symbol(symbol) in {
-                            .Some(resolved_symbol) then {
-                                return self.callable_c_name(resolved_symbol);
-                            },
-                            .None() then {},
-                        };
-                        self.qualified_name(symbol)
-                    },
-                },
-            },
-        };
     };
 
     public precompute_callable_c_name_cache(self): Void = {
@@ -1708,64 +987,13 @@ given CodeGen {
         };
     };
 
-    public build_method_owner_type_cache(self): Dict[UInt, Type] = {
-        let mutable cache = Dict[UInt, Type].new();
-        for function_ref in self.program.functions then {
-            when function_ref.kind in {
-                .Given(target_type, _, _, _) then cache.insert(
-                    function_ref.identifier.def_id.id,
-                    target_type,
-                ),
-                .Global() then when self.receiver_owner_type_from_typed_params(
-                    function_ref.params,
-                ) in {
-                    .Some(owner_type) then cache.insert(
-                        function_ref.identifier.def_id.id,
-                        owner_type,
-                    ),
-                    .None() then {},
-                },
-            };
-        };
-
-        for global in self.program.globals then {
-            when global in {
-                .Given(target_type, _, _, methods, _) then {
-                    for method in methods then {
-                        cache.insert(method.def_id.id, target_type);
-                    };
-                },
-                .Function(identifier, params, _, _) then {
-                    when self.receiver_owner_type_from_typed_params(params) in {
-                        .Some(owner_type) then cache.insert(
-                            identifier.def_id.id,
-                            owner_type,
-                        ),
-                        .None() then when self.receiver_owner_type_from_function_type(
-                            identifier.symbol_type,
-                        ) in {
-                            .Some(owner_type) then cache.insert(
-                                identifier.def_id.id,
-                                owner_type,
-                            ),
-                            .None() then {},
-                        },
-                    };
-                },
-                _ then {},
-            };
-        };
-        return cache;
-    };
-
     /// 一次预热，把 codegen 里「按 DefId 反查 globals 声明」的多次全量扫描收敛成查表。
     /// 结果只取决于 program.globals，故在构造时一次性建好。
     /// 取值语义与原来的线性扫描一致：同 id 重复出现时取先出现者。
     public build_def_id_indices(self): Void = {
-        self.method_owner_type_cache = self.build_method_owner_type_cache();
         let mutable foreign_types = Set[UInt].new();
-        let mutable struct_fields = Dict[UInt, List[TypedField]].new();
-        let mutable enum_cases = Dict[UInt, List[TypedEnumCase]].new();
+        let mutable struct_fields = Dict[UInt, List[MIRStructField]].new();
+        let mutable enum_cases = Dict[UInt, List[MIREnumCase]].new();
         let mutable foreign_fns = Set[UInt].new();
         let mutable foreign_vars = Set[UInt].new();
 
@@ -1824,232 +1052,22 @@ given CodeGen {
     };
 
     callable_c_name(self, symbol: Symbol): String = {
-        // Constructor overloads must be distinguished by their nominal owner.
-        // Several private types expose `new`; a bare mangled name such as
-        // `_f1765_new` collides across owners and cannot be a C ABI spelling.
-        when self.concrete_callable_info(symbol.def_id) in {
-            .Some(info) then when info.owner_type in {
-                .Some(owner_type) then {
-                    if info.logical_name == "new" then {
-                        let owner_c_name = self.emitted_type_c_name_fallback(owner_type);
-                        return self.compose_method_c_name(owner_c_name, "new");
-                    };
-                },
-                .None() then {},
-            },
-            .None() then {},
-        };
-        let is_private_method = when self.context.get_access(symbol.def_id) in {
-            .Some(access) then access is .Private(),
-            .None() then false,
-        };
-        if is_private_method and not self.is_foreign_function_def_id(symbol.def_id) and not self.context.has_declared_cname(
-            symbol.def_id,
-        ) then {
-            when self.method_owner_type(symbol.def_id) in {
-                .Some(_) then {
-                    when self.context.get_c_identifier(symbol.def_id) in {
-                        .Some(derived_c_name) then {
-                            return derived_c_name;
-                        },
-                        .None() then {},
-                    };
-                },
-                .None() then {},
-            };
-        };
-        when self.current_function_owner_type in {
-            .Some(owner_type) then {
-                when self.extract_helper_method_name_from_symbol(
-                    self.context.symbol_name(symbol),
-                ) in {
-                    .Some(helper_method_name) then {
-                        when self.method_owner_type(symbol.def_id) in {
-                            .Some(method_owner) then {
-                                if self.context.contains_generic_parameter(method_owner) and self.owner_types_match(
-                                    method_owner,
-                                    owner_type,
-                                ) then {
-                                    let owner_c_name = self.emitted_type_c_name_fallback(
-                                        owner_type,
-                                    );
-                                    return self.compose_method_c_name(
-                                        owner_c_name,
-                                        helper_method_name,
-                                    );
-                                };
-                            },
-                            .None() then {},
-                        };
-                    },
-                    .None() then {},
-                };
+        return self.callable_c_name_cache.get(symbol.def_id.id)
+            or else self.compute_callable_c_name_uncached(symbol);
+    };
 
-                when self.method_owner_type(symbol.def_id) in {
-                    .Some(method_owner) then {
-                        if self.context.contains_generic_parameter(method_owner) and self.owner_types_match(
-                            method_owner,
-                            owner_type,
-                        ) then when self.context.get_function_type(symbol.def_id) in {
-                            .Some(function_type) then {
-                                if self.function_type_param_count(function_type) > 0 then {
-                                    let owner_c_name = self.emitted_type_c_name_fallback(
-                                        owner_type,
-                                    );
-                                    return self.compose_method_c_name(
-                                        owner_c_name,
-                                        self.context.symbol_name(symbol),
-                                    );
-                                };
-                            },
-                            .None() then {},
-                        };
-                    },
-                    .None() then {},
-                };
-            },
-            .None() then {},
+    compute_callable_c_name_uncached(self, symbol: Symbol): String = {
+        let is_top_level_main = symbol.kind is .Function()
+            and self.context.symbol_name(symbol) == "main"
+            ;
+        if is_top_level_main then {
+            return "__koral_user_main";
         };
-
-        let resolved_name = if self.should_use_current_owner_resolution(symbol) then {
-            when self.current_owner_method_symbol(symbol) in {
-                .Some(resolved_symbol) then self.callable_c_name(resolved_symbol),
-                .None() then self.callable_c_name_cache.get(symbol.def_id.id) or else self.compute_callable_c_name_uncached(
-                    symbol,
-                ),
-            }
-        } else self.callable_c_name_cache.get(symbol.def_id.id) or else self.compute_callable_c_name_uncached(
-            symbol,
+        return self.c_identifier_opt(symbol.def_id) or else panic(
+            internal_compiler_error(
+                "MIR callable is missing its canonical C identity: \(self.context.symbol_name(symbol)) #\(symbol.def_id.id)",
+            ),
         );
-
-        let resolved_runes = resolved_name.to_runes();
-        let is_generic_placeholder_name = resolved_runes.count() >= 3 and resolved_runes[
-            UInt(0)
-        ] >= 'A' and resolved_runes[0] <= 'Z' and resolved_runes[1] == '_';
-        if is_generic_placeholder_name then {
-            let method_suffix = resolved_name.substring(2...);
-            if method_suffix == "to_list" then {
-                when symbol.symbol_type in {
-                    .FunctionType(params, _, _) then {
-                        if not params.is_empty() then {
-                            let mutable receiver_type = params[0].param_type;
-                            if not self.context.contains_generic_parameter(
-                                receiver_type,
-                            ) then {
-                                let owner_c_name = self.emitted_type_c_name_fallback(
-                                    receiver_type,
-                                );
-                                return self.compose_method_c_name(
-                                    owner_c_name,
-                                    method_suffix,
-                                );
-                            };
-                        };
-                    },
-                    .ForeignFunctionType(params, _) then {
-                        if not params.is_empty() then {
-                            let mutable receiver_type = params[0].param_type;
-                            if not self.context.contains_generic_parameter(
-                                receiver_type,
-                            ) then {
-                                let owner_c_name = self.emitted_type_c_name_fallback(
-                                    receiver_type,
-                                );
-                                return self.compose_method_c_name(
-                                    owner_c_name,
-                                    method_suffix,
-                                );
-                            };
-                        };
-                    },
-                    _ then {},
-                };
-            };
-        };
-
-        when self.extract_template_prefixed_method_name(resolved_name) in {
-            .Some(method_suffix) then {
-                if method_suffix == "to_list" then {
-                    when symbol.symbol_type in {
-                        .FunctionType(params, _, _) then {
-                            if not params.is_empty() then {
-                                let mutable receiver_type = params[0].param_type;
-                                let receiver_is_ref_like = type_is_handle(receiver_type);
-                                if not receiver_is_ref_like and not self.context.contains_generic_parameter(
-                                    receiver_type,
-                                ) then {
-                                    let owner_c_name = self.emitted_type_c_name_fallback(
-                                        receiver_type,
-                                    );
-                                    return self.compose_method_c_name(
-                                        owner_c_name,
-                                        method_suffix,
-                                    );
-                                };
-                            };
-                        },
-                        .ForeignFunctionType(params, _) then {
-                            if not params.is_empty() then {
-                                let mutable receiver_type = params[0].param_type;
-                                let receiver_is_ref_like = type_is_handle(receiver_type);
-                                if not receiver_is_ref_like and not self.context.contains_generic_parameter(
-                                    receiver_type,
-                                ) then {
-                                    let owner_c_name = self.emitted_type_c_name_fallback(
-                                        receiver_type,
-                                    );
-                                    return self.compose_method_c_name(
-                                        owner_c_name,
-                                        method_suffix,
-                                    );
-                                };
-                            };
-                        },
-                        _ then {},
-                    };
-                };
-            },
-            .None() then {},
-        };
-
-        return resolved_name;
-    };
-
-    receiver_owner_type_from_function_type(self, function_type: Type): Option[Type] = {
-        let _ = self;
-        return when function_type in {
-            .FunctionType(params, _, _) then {
-                if params.is_empty() then {
-                    return Option[Type].None();
-                };
-                let mutable receiver_type = params[0].param_type;
-                Option[Type].Some(
-                    when receiver_type in {
-                        .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
-                        _ then receiver_type,
-                    },
-                )
-            },
-            .ForeignFunctionType(params, _) then {
-                if params.is_empty() then {
-                    return Option[Type].None();
-                };
-                let mutable receiver_type = params[0].param_type;
-                Option[Type].Some(
-                    when receiver_type in {
-                        .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then inner,
-                        _ then receiver_type,
-                    },
-                )
-            },
-            _ then Option[Type].None(),
-        };
-    };
-
-    codegen_layout_info(self, t: Type): Option[TypeLayoutInfo] = {
-        let _ = self;
-        let _ = t;
-        return Option[TypeLayoutInfo].None();
     };
 
     /// Owner identity of a receiver type. Two types are "the same receiver" iff
@@ -2063,10 +1081,6 @@ given CodeGen {
     };
 
     concrete_type_c_name_fallback(self, t: Type): Option[String] = {
-        if self.codegen_layout_info(t) is .Some(layout) then {
-            return Option[String].Some(layout.emitted_type_name);
-        };
-
         return when t in {
             .StructureType(def_id) or .EnumType(def_id) then {
                 when self.c_identifier_opt(def_id) in {
@@ -2135,10 +1149,6 @@ given CodeGen {
     };
 
     receiver_type_lookup_name_fallback(self, t: Type): String = {
-        if self.codegen_layout_info(t) is .Some(layout) then {
-            return layout.receiver_lookup_name;
-        };
-
         return when t in {
             .ReferenceType(inner_ref) or .MutableReferenceType(inner_ref) or .BorrowedReferenceType(inner_ref) or .MutableBorrowedReferenceType(inner_ref) or .PointerType(inner_ref) or .MutablePointerType(inner_ref) or .WeakReferenceType(inner_ref) or .MutableWeakReferenceType(inner_ref) then self.receiver_type_lookup_name_fallback(
                 inner_ref,
@@ -2191,9 +1201,6 @@ given CodeGen {
     };
 
     emitted_type_c_name_fallback(self, t: Type): String = {
-        if self.codegen_layout_info(t) is .Some(layout) then {
-            return layout.emitted_type_name;
-        };
         return self.concrete_type_c_name_fallback(t) or else self.sanitize_codegen_identifier(
             self.context.type_display_name(t),
         );
@@ -2212,16 +1219,11 @@ given CodeGen {
             _ then false,
         };
         if not managed then {
-            when concrete in {
-                .StructureType(_) or .EnumType(_) or .GenericStruct(...) or .GenericEnum(...) then {
-                    when self.find_type_def_id_by_layout_or_template(concrete) in {
-                        .Some(def_id) then {
-                            managed = self.context.nominal_layout_kind(def_id) is .Managed();
-                        },
-                        .None() then {},
-                    };
+            when self.program.concrete_type_layout_def_id(concrete) in {
+                .Some(def_id) then {
+                    managed = self.context.nominal_layout_kind(def_id) is .Managed();
                 },
-                _ then {},
+                .None() then {},
             };
         };
         self.managed_nominal_layout_cache.insert(t, managed);
@@ -2258,180 +1260,27 @@ given CodeGen {
         return a.equals(b);
     };
 
-    // 查找类型定义的 DefId（TypeDef 类型，排除函数/变量）
-    find_type_def_id_by_name(self, name: String): Option[DefId] = {
-        let def_ids = self.type_def_ids_named(name);
-        return when def_ids.get(UInt(0)) in {
-            .Some(def_id) then Option[DefId].Some(def_id),
-            .None() then Option[DefId].None(),
-        };
-    };
-
-    target_type_module_path(self, target_type: Type): List[String] = {
-        return when target_type in {
-            .StructureType(def_id) or .EnumType(def_id) then self.context.get_module_path(
-                def_id,
-            ) or else List[String].new(),
-            .OpaqueType(def_id) then when self.context.lookup_type(def_id) in {
-                .Some(mapped_type) then self.target_type_module_path(mapped_type),
-                .None() then List[String].new(),
-            },
-            _ then List[String].new(),
-        };
-    };
-
     concrete_layout_key_for_type(self, t: Type): String = {
         return self.context.get_layout_key(t);
     };
 
     concrete_layout_key_for_def_id(self, def_id: DefId): Option[String] = {
-        if self.context.is_generic_instantiation(def_id) or self.context.get_template_def_id(
-            def_id,
-        ).is_valid() then {
-            return when self.canonical_generic_layout_name(def_id) in {
-                .Some(key) then Option[String].Some(key),
-                .None() then Option[String].Some(
-                    self.context.get_layout_key(Type.EnumType(def_id)),
-                ),
-            };
+        return when self.c_identifier_opt(def_id) in {
+            .Some(name) then Option[String].Some(name),
+            .None() then Option[String].None(),
         };
-        let name = self.context.get_name(def_id) or else {
-            return Option[String].None();
-        };
-        let module_path = self.context.get_module_path(def_id) or else List[String].new();
-        let is_private = if self.context.get_access(def_id) is .Some(access) then access is .Private()
-        else false;
-        let source_file = self.context.get_source_file(def_id) or else "";
-
-        let mutable out = StringBuilder.new();
-        let mutable needs_separator = false;
-        if not module_path.is_empty() then {
-            // 符号前缀取自派生身份键（§5.3.1），不是模块路径：路径带消费方
-            // 拼写，换依赖 key 就变。
-            out.push_string(self.context.symbol_key_for_module_path(module_path));
-            needs_separator = true;
-        };
-        if is_private and not source_file.is_empty() then {
-            let mutable hash: WrappingUInt32 = 0;
-            for byte in source_file.bytes() then {
-                hash = hash * 31 + WrappingUInt32(byte);
-            };
-            if needs_separator then {
-                out.push_byte('_');
-            };
-            out.push_byte('f');
-            out.push_string((UInt(hash % 10000)).to_string());
-            needs_separator = true;
-        };
-        if needs_separator then {
-            out.push_byte('_');
-        };
-        out.push_string(name);
-        return Option[String].Some(out.to_string());
     };
 
-    // 仅按单态化后的 concrete layout 查找类型 DefId。
     find_type_def_id_by_layout_or_template(self, t: Type): Option[DefId] = {
-        let canonical_name = when t in {
-            .GenericStruct(template_def_id, args) or .GenericEnum(template_def_id, args) then {
-                let template_name = self.context.get_template_name(template_def_id) or else {
-                    def_id_spelling(template_def_id)
-                };
-                let mutable arg_keys = List[String].new();
-                for arg in args then {
-                    arg_keys.push(self.context.get_layout_key(arg));
-                };
-                let mutable key = StringBuilder.new();
-                key.push_string(template_name);
-                if not arg_keys.is_empty() then {
-                    key.push_byte('_');
-                    key.push_string(arg_keys.join_to_string("_"));
-                };
-                if template_def_id.is_valid() then {
-                    key.push_string("_d");
-                    key.push_string(template_def_id.id.to_string());
-                };
-                Option[String].Some(key.to_string())
-            },
-            _ then Option[String].None(),
-        };
-        if canonical_name is .Some(layout_name) then {
-            if self.find_type_def_id_by_name(layout_name) is .Some(def_id) then {
-                return Option[DefId].Some(def_id);
-            };
-        };
-        let layout_name = self.concrete_layout_key_for_type(t);
-        if self.find_type_def_id_by_name(layout_name) is .Some(def_id) then {
-            return Option[DefId].Some(def_id);
-        };
-
-        return Option[DefId].None();
+        return self.program.concrete_type_layout_def_id(t);
     };
 
-    concrete_struct_fields_from_program(self, def_id: DefId): Option[List[TypedField]] = {
+    concrete_struct_fields_from_program(self, def_id: DefId): Option[List[MIRStructField]] = {
         return self.struct_fields_by_def_id.get(def_id.id);
     };
 
-    concrete_enum_cases_from_program(self, def_id: DefId): Option[List[TypedEnumCase]] = {
+    concrete_enum_cases_from_program(self, def_id: DefId): Option[List[MIREnumCase]] = {
         return self.enum_cases_by_def_id.get(def_id.id);
-    };
-
-    lookup_enum_case_index_and_params(
-        self,
-        def_id: DefId,
-        case_name: String,
-    ): Option[Pair[UInt, List[EnumCaseParam]]] = {
-        let enum_cases_opt = when self.context.get_enum_cases(def_id) in {
-            .Some(enum_cases) then Option[List[EnumCaseInfo]].Some(enum_cases),
-            .None() then {
-                when self.concrete_enum_cases_from_program(def_id) in {
-                    .Some(typed_cases) then {
-                        let mutable enum_cases = List[EnumCaseInfo].new();
-                        for typed_case in typed_cases then {
-                            let mutable params = List[EnumCaseParam].new();
-                            for field in typed_case.fields then {
-                                params.push(
-                                    EnumCaseParam(
-                                        field.name,
-                                        field.field_type,
-                                        field.named,
-                                        field.default_value,
-                                    ),
-                                );
-                            };
-                            enum_cases.push(EnumCaseInfo(typed_case.name, params));
-                        };
-                        Option[List[EnumCaseInfo]].Some(enum_cases)
-                    },
-                    .None() then Option[List[EnumCaseInfo]].None(),
-                }
-            },
-        };
-
-        return when enum_cases_opt in {
-            .Some(enum_cases) then {
-                let mutable found_index: UInt = 0;
-                let mutable found_params = List[EnumCaseParam].new();
-                let mutable found = false;
-                let mutable i: UInt = 0;
-                for uc in enum_cases then {
-                    if self.enum_case_name_matches(case_name, uc.name) then {
-                        found_index = i;
-                        found_params = uc.params;
-                        found = true;
-                    };
-                    i += 1;
-                };
-                let resolved = when found in {
-                    true then Option[Pair[UInt, List[EnumCaseParam]]].Some(
-                        Pair[UInt, List[EnumCaseParam]](found_index, found_params),
-                    ),
-                    false then Option[Pair[UInt, List[EnumCaseParam]]].None(),
-                };
-                resolved
-            },
-            .None() then Option[Pair[UInt, List[EnumCaseParam]]].None(),
-        };
     };
 
     // ── 限定名与 C 标识符查询 ─────────────────────────────────────────────────
@@ -2439,7 +1288,7 @@ given CodeGen {
     /// 获取 Symbol 的 C 限定名（用于代码生成中的变量/函数引用）
     ///
     /// - Foreign 函数使用原始名称（或 cname）
-    /// - 全局符号优先使用 mono 产出的 codegen_view 中的映射
+    /// - 全局符号使用 DefId 绑定的 canonical C 标识符
     /// - 局部变量使用 `{name}_{defId}` 格式
     public qualified_name_value(self, symbol: Symbol): String = {
         if self.is_foreign_function_def_id(symbol.def_id) then {
@@ -2462,14 +1311,6 @@ given CodeGen {
         };
 
         if is_global then {
-            if self.should_use_current_owner_resolution(symbol) then {
-                when self.current_owner_method_symbol(symbol) in {
-                    .Some(resolved_symbol) then {
-                        return self.callable_c_name(resolved_symbol);
-                    },
-                    .None() then {},
-                };
-            };
             return self.c_identifier_opt(symbol.def_id) or else {
                 self.sanitize_codegen_identifier(self.context.symbol_name(symbol))
             };
@@ -2553,7 +1394,7 @@ given CodeGen {
         return self.c_identifier_for_symbol_value(symbol);
     };
 
-    public c_identifier_for_param(self, param: TypedParam): String = {
+    public c_identifier_for_param(self, param: MIRParameter): String = {
         return self.sanitize_codegen_identifier(param.name);
     };
 
@@ -2719,7 +1560,9 @@ given CodeGen {
                 layout_key.push_string(template_name);
                 if not arg_keys.is_empty() then {
                     layout_key.push_byte('_');
-                    layout_key.push_string(arg_keys.join_to_string("_"));
+                    layout_key.push_string(
+                        self.context.joined_layout_argument_keys(arg_keys),
+                    );
                 };
                 if template_def_id.is_valid() then {
                     layout_key.push_string("_d");
@@ -2915,69 +1758,6 @@ given CodeGen {
         return self.c_type_name_cache.get(stable_type_key(t)) or else self.compute_c_type_name_uncached(
             t,
         );
-    };
-
-    nominal_type_from_c_type_name(self, c_type: String): Option[Type] = {
-        let raw_name = if c_type.starts_with("struct ") then c_type.substring(
-            7..<c_type.count(),
-        )
-        else if c_type.starts_with("enum ") then c_type.substring(5..<c_type.count())
-        else "";
-        if raw_name.is_empty() then {
-            return Option[Type].None();
-        };
-
-        for id in 1..<self.context.next_def_id() then {
-            let def_id = DefId(id);
-            let candidate = self.c_identifier_opt(def_id) or else "";
-            if candidate == raw_name then {
-                return when self.context.get_kind(def_id) in {
-                    .Some(kind) then when kind in {
-                        .TypeDef(type_kind) then when type_kind in {
-                            .Structure() then Option[Type].Some(
-                                Type.StructureType(def_id),
-                            ),
-                            .Enum() then Option[Type].Some(Type.EnumType(def_id)),
-                            .Opaque() then Option[Type].Some(Type.OpaqueType(def_id)),
-                            _ then Option[Type].None(),
-                        },
-                        .GenericTemplate(template_kind) then when template_kind in {
-                            .Structure() then Option[Type].Some(
-                                Type.StructureType(def_id),
-                            ),
-                            .Enum() then Option[Type].Some(Type.EnumType(def_id)),
-                            _ then Option[Type].None(),
-                        },
-                        _ then Option[Type].None(),
-                    },
-                    .None() then Option[Type].None(),
-                };
-            };
-        };
-        return Option[Type].None();
-    };
-
-    // 将 C 类型字符串反向映射为内部 Type（用于临时变量类型跟踪）。
-    type_from_c_type_name(self, c_type: String): Type = {
-        return when c_type in {
-            "int8_t" then Type.Int8Type(),
-            "int16_t" then Type.Int16Type(),
-            "int32_t" then Type.Int32Type(),
-            "int64_t" then Type.Int64Type(),
-            "intptr_t" then Type.IntType(),
-            "uint8_t" then Type.UInt8Type(),
-            "uint16_t" then Type.UInt16Type(),
-            "uint32_t" then Type.UInt32Type(),
-            "uint64_t" then Type.UInt64Type(),
-            "uintptr_t" then Type.UIntType(),
-            "float" then Type.Float32Type(),
-            "double" then Type.Float64Type(),
-            "int" then Type.BoolType(),
-            "void" then Type.VoidType(),
-            _ then {
-                self.nominal_type_from_c_type_name(c_type) or else Type.Unknown()
-            },
-        };
     };
 
     // ── 临时变量生成 ──────────────────────────────────────────────────────────

@@ -13,11 +13,42 @@ given MIRVerifier {
 
     public verify(self): Result[Void] = {
         let _ = self.verify_trait_vtable_inventory() or return;
+        let _ = self.verify_type_layout_inventory() or return;
         for global in self.program.globals then {
             let _ = self.verify_global(global) or return;
         };
         for function in self.program.functions then {
             let _ = self.verify_function(function) or return;
+        };
+        return Result[Void].Ok({});
+    };
+
+    private verify_type_layout_inventory(self): Result[Void] = {
+        for global in self.program.globals then {
+            let identifier = when global in {
+                .ForeignType(value)
+                or .ForeignStruct(value, _)
+                or .StructDeclaration(value, _)
+                or .EnumDeclaration(value, _) then Option[Symbol].Some(value),
+                _ then Option[Symbol].None(),
+            };
+            when identifier in {
+                .Some(symbol) then {
+                    when self.program.concrete_type_layout_def_id(symbol.symbol_type) in {
+                        .Some(def_id) then if def_id != symbol.def_id then {
+                            return Result[Void].Error(
+                                "MIR verification failed in type layout \(self.program.context.symbol_name(symbol)): points to a different declaration",
+                            );
+                        },
+                        .None() then {
+                            return Result[Void].Error(
+                                "MIR verification failed in type layout \(self.program.context.symbol_name(symbol)): identity is missing",
+                            );
+                        },
+                    };
+                },
+                .None() then {},
+            };
         };
         return Result[Void].Ok({});
     };
@@ -85,6 +116,16 @@ given MIRVerifier {
             if not method.trait_method_def_id.is_valid() then {
                 return Result[Void].Error(
                     "MIR verification failed in trait vtable \(vtable.trait_name).\(method.name): invalid method DefId",
+                );
+            };
+            if not method.implementation_def_id.is_valid() then {
+                return Result[Void].Error(
+                    "MIR verification failed in trait vtable \(vtable.trait_name).\(method.name): invalid implementation DefId",
+                );
+            };
+            if self.program.context.get_function_type(method.implementation_def_id) is .None() then {
+                return Result[Void].Error(
+                    "MIR verification failed in trait vtable \(vtable.trait_name).\(method.name): implementation has no function type",
                 );
             };
             if seen_methods.contains(method.name) then {
@@ -1219,6 +1260,36 @@ given MIRVerifier {
                 function,
                 "trait method call method index does not match method name",
             );
+        };
+        if call.vtable_slot_names.count() != ordered_names.count() then {
+            return self.fail(
+                function,
+                "trait method call vtable slot count does not match trait metadata (\(call.vtable_slot_names.count()) vs \(ordered_names.count()))",
+            );
+        };
+        for pair in call.vtable_slot_names.lazy().zip[String, ListIterator[String], List[String]](
+            ordered_names,
+        ) then {
+            if pair.first != pair.second then {
+                return self.fail(
+                    function,
+                    "trait method call vtable slot order does not match trait metadata",
+                );
+            };
+        };
+        if call.signature_param_types.count() != call.arguments.count() + 1 then {
+            return self.fail(
+                function,
+                "trait method call signature parameter count does not match call",
+            );
+        };
+        for param_type in call.signature_param_types then {
+            if self.program.context.contains_generic_parameter(param_type) then {
+                return self.fail(
+                    function,
+                    "trait method call signature has unresolved generic type",
+                );
+            };
         };
         let _ = self.verify_value(function, call.receiver, local_ids, local_types) or return;
         for argument in call.arguments then {

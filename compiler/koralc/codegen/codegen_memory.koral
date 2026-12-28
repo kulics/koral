@@ -52,70 +52,7 @@ type EnumNicheLayout(
 
 given CodeGen {
     public needs_drop(self, var_type: Type): Bool = {
-        when self.needs_drop_cache.get(var_type) in {
-            .Some(result) then return result,
-            .None() then {},
-        };
-        let mutable result = when var_type in {
-            .OpaqueType(def_id) then {
-                when self.context.lookup_type(def_id) in {
-                    .Some(mapped) then when mapped in {
-                        .TraitObject(...) then true,
-                        _ then self.needs_drop(mapped),
-                    },
-                    .None() then false,
-                }
-            },
-            .StructureType(def_id) then if self.is_foreign_type_def_id(def_id) then false
-            else self.nominal_type_needs_drop(var_type, Option[DefId].Some(def_id)),
-            .EnumType(def_id) then self.nominal_type_needs_drop(
-                var_type,
-                Option[DefId].Some(def_id),
-            ),
-            .GenericStruct(...) or .GenericEnum(...) then self.nominal_type_needs_drop(
-                var_type,
-                self.find_type_def_id_by_layout_or_template(var_type),
-            ),
-            .BorrowedReferenceType(_) or .MutableBorrowedReferenceType(_) or .PointerType(_) or .MutablePointerType(_) then false,
-            .ReferenceType(_) or .MutableReferenceType(_) or .FunctionType(...) or .WeakReferenceType(_) or .MutableWeakReferenceType(_) or .TraitObject(...) or .TypeVar(_) then true,
-            _ then false,
-        };
-        self.needs_drop_cache.insert(var_type, result);
-        return result;
-    };
-
-    nominal_type_needs_drop(self, var_type: Type, def_id: Option[DefId]): Bool = {
-        if self.uses_managed_nominal_representation(var_type) then {
-            return true;
-        };
-        return when def_id in {
-            .Some(id) then {
-                when self.concrete_struct_fields_from_def(id) in {
-                    .Some(fields) then {
-                        for field in fields then {
-                            if self.needs_drop(field.field_type) then {
-                                return true;
-                            };
-                        };
-                    },
-                    .None() then {},
-                };
-                when self.concrete_enum_cases_from_def(id) in {
-                    .Some(cases) then {
-                        for case_info in cases then {
-                            for field in case_info.fields then {
-                                if self.needs_drop(field.field_type) then {
-                                    return true;
-                                };
-                            };
-                        };
-                    },
-                    .None() then {},
-                };
-                false
-            },
-            .None() then true,
-        };
+        return self.program.type_requires_drop(var_type);
     };
 
     // ── RC 分流（concurrency-design.md §RC 分流）────────────────────────────
@@ -382,7 +319,7 @@ given CodeGen {
     };
 
     /// 按 case 列表判定 niche 布局；形状不对（或参数类型没有 niche）返回 None。
-    enum_niche_layout(self, cases: List[TypedEnumCase]): Option[EnumNicheLayout] = {
+    enum_niche_layout(self, cases: List[MIREnumCase]): Option[EnumNicheLayout] = {
         if cases.count() != 2 then {
             return Option[EnumNicheLayout].None();
         };
@@ -391,7 +328,7 @@ given CodeGen {
         let mutable payload_case_index = 0;
         let mutable payload_count = 0;
         let mutable payload_case_name = "";
-        let mutable payload_fields = List[TypedEnumCaseField].new();
+        let mutable payload_fields = List[MIREnumCaseField].new();
         let mutable case_index = 0;
         for case_info in cases then {
             if case_info.fields.is_empty() then {

@@ -64,7 +64,6 @@ type mutable MIRFunctionCodeEmitter(
     mutable current_statement_index: Int,
     mutable lambda_counter: Int,
     mutable nested_definitions: CodegenBuffer,
-    mutable current_owner_callable_name_cache_prefix: Option[String],
     mutable callable_name_cache: Dict[UInt, String],
     mutable init_flag_name_cache: Dict[Int, String],
     mutable block_label_cache: Dict[Int, String],
@@ -187,12 +186,6 @@ given MIRFunctionCodeEmitter {
             0,
             0,
             CodegenBuffer.new(),
-            when codegen.current_function_owner_type in {
-                .Some(owner_type) then Option[String].Some(
-                    codegen.receiver_owner(owner_type).display(),
-                ),
-                .None() then Option[String].None(),
-            },
             Dict[UInt, String].new(),
             Dict[Int, String].new(),
             Dict[Int, String].new(),
@@ -2179,19 +2172,19 @@ given MIRFunctionCodeEmitter {
             let member_base = "\(payload_expr)->data.\(self.codegen.sanitize_codegen_identifier(construction.case_name))";
             let mutable argument_index = 0;
             for field in case_info.second then {
-                if not self.codegen.type_is_void(field.param_type) then {
+                if not self.codegen.type_is_void(field.field_type) then {
                     let arg_value = construction.arguments[argument_index];
                     let emission = self.emit_field_source_value(arg_value);
                     let field_dest = "\(member_base).\(self.codegen.sanitize_codegen_identifier(field.name))";
                     let assigned_expression = self.adapt_expression_for_target_type(
                         emission.expression,
                         self.type_of_value(arg_value),
-                        field.param_type,
+                        field.field_type,
                         false,
                         arg_value is .Operand(.Function(_)),
                     );
                     self.codegen.append_copy_or_move_assignment(
-                        field.param_type,
+                        field.field_type,
                         assigned_expression,
                         field_dest,
                         self.should_copy_borrowed_aggregate_field(arg_value),
@@ -2238,19 +2231,19 @@ given MIRFunctionCodeEmitter {
         };
         let mutable argument_index = 0;
         for field in case_info.second then {
-            if not self.codegen.type_is_void(field.param_type) then {
+            if not self.codegen.type_is_void(field.field_type) then {
                 let arg_value = construction.arguments[argument_index];
                 let emission = self.emit_field_source_value(arg_value);
                 let field_dest = "\(expression).data.\(self.codegen.sanitize_codegen_identifier(construction.case_name)).\(self.codegen.sanitize_codegen_identifier(field.name))";
                 let assigned_expression = self.adapt_expression_for_target_type(
                     emission.expression,
                     self.type_of_value(arg_value),
-                    field.param_type,
+                    field.field_type,
                     false,
                     arg_value is .Operand(.Function(_)),
                 );
                 self.codegen.append_copy_or_move_assignment(
-                    field.param_type,
+                    field.field_type,
                     assigned_expression,
                     field_dest,
                     self.should_copy_borrowed_aggregate_field(arg_value),
@@ -2489,7 +2482,6 @@ given MIRFunctionCodeEmitter {
     emit_trait_method_call(self, call: MIRTraitMethodCall): MIRValueEmission = {
         let receiver = self.emit_value_source(call.receiver);
         let mutable arg_values = List[String].new();
-        let mutable arg_types = List[Type].new();
         for pair in call.arguments.lazy().enumerate() then {
             let idx = pair.first;
             let ownership = call.argument_ownerships[idx];
@@ -2508,7 +2500,6 @@ given MIRFunctionCodeEmitter {
                 false,
             );
             arg_values.push(emission.expression);
-            arg_types.push(self.type_of_value(pair.second));
             if ownership is .Move() then {
                 self.consume_moved_source(pair.second);
             };
@@ -2518,13 +2509,10 @@ given MIRFunctionCodeEmitter {
             receiver.expression,
             call.receiver_ownership,
             self.type_of_value(call.receiver),
-            call.trait_name,
-            call.trait_def_id,
-            self.type_list_to_ref_list(call.trait_type_args),
             call.method_name,
-            call.method_index,
+            call.vtable_slot_names,
+            call.signature_param_types,
             arg_values,
-            arg_types,
             call.result_type,
         );
         if call.receiver_ownership is .Move() then {
@@ -2542,55 +2530,20 @@ given MIRFunctionCodeEmitter {
         receiver_result: String,
         receiver_ownership: MIROwnershipUse,
         receiver_type: Type,
-        trait_name: String,
-        trait_def_id: DefId,
-        trait_type_args: List[Type],
         method_name: String,
-        method_index: Int,
+        slot_names: List[String],
+        signature_param_types: List[Type],
         arg_values: List[String],
-        arg_types: List[Type],
         result_type: Type,
     ): String = {
-        let members = self.codegen.get_ordered_trait_members_for_vtable(
-            trait_name,
-            trait_def_id,
-            self.codegen.trait_object_type_from_name(trait_name),
-            trait_type_args,
-        );
-        let mutable dispatch_method_name = method_name;
-        let mutable signature_return_type = result_type;
-        let mutable signature_param_types = List[Type].new();
-        if method_index >= 0 and method_index < members.count() then {
-            let member = members[method_index];
-            dispatch_method_name = member.name;
-            signature_return_type = member.return_type or else signature_return_type;
-            for p in member.parameters then {
-                signature_param_types.push(p.param_type or else Type.Unknown());
-            };
-        } else {
-            for member in members then {
-                if member.name == method_name then {
-                    dispatch_method_name = member.name;
-                    signature_return_type = member.return_type or else signature_return_type;
-                    for p in member.parameters then {
-                        signature_param_types.push(p.param_type or else Type.Unknown());
-                    };
-                    break;
-                };
-            };
-        };
-
-        let mutable effective_return_type = when result_type in {
-            .Unknown() then signature_return_type,
-            _ then result_type,
-        };
+        let dispatch_method_name = method_name;
         let mutable method_param_types = List[String].new();
         method_param_types.push("struct __koral_Ref");
         for pair in arg_values.lazy().enumerate() then {
             let arg_index = pair.first;
-            let mutable expected_type = if arg_index + 1 < signature_param_types.count() then signature_param_types[
+            let expected_type = if arg_index + 1 < signature_param_types.count() then signature_param_types[
                 arg_index + 1
-            ] else arg_types[arg_index];
+            ] else Type.Unknown();
             method_param_types.push(self.codegen.c_type_name(expected_type));
         };
         let ref_var = self.codegen.next_temp_with_init(
@@ -2612,16 +2565,16 @@ given MIRFunctionCodeEmitter {
         let sanitized_method = self.codegen.sanitize_codegen_identifier(
             dispatch_method_name,
         );
-        let mutable return_c_type = self.codegen.c_type_name(effective_return_type);
+        let mutable return_c_type = self.codegen.c_type_name(result_type);
         let method_param_types_text = join_strings(method_param_types, ", ");
         let mutable method_field_type = "\(return_c_type) (*\(sanitized_method))(\(method_param_types_text) )";
         let vtable_struct = self.vtable_prefix_struct_type_for_mir_method(
-            members,
+            slot_names,
             dispatch_method_name,
             method_field_type,
         );
         let vt_call_target = "((\(vtable_struct)*)\(receiver_result).vtable)->\(sanitized_method)";
-        if self.codegen.type_is_void_or_never(effective_return_type) then {
+        if self.codegen.type_is_void_or_never(result_type) then {
             self.codegen.add_indent();
             self.codegen.buffer.push_string(vt_call_target);
             self.codegen.buffer.push_string("(");
@@ -2638,7 +2591,7 @@ given MIRFunctionCodeEmitter {
 
     vtable_prefix_struct_type_for_mir_method(
         self,
-        members: List[MIRTraitVTableMethod],
+        slot_names: List[String],
         method_name: String,
         method_field_type: String,
     ): String = {
@@ -2646,15 +2599,15 @@ given MIRFunctionCodeEmitter {
         // 与 `generate_vtable_struct_definition` 发的头字段名保持一致：这个内联
         // 结构体是照着真 vtable 的布局捏的，字段名必须逐个对齐才能按偏移取到方法。
         code.push_string("struct { struct __koral_VTableHeader _Base; ");
-        if members.is_empty() then {
+        if slot_names.is_empty() then {
             code.push_string(method_field_type);
             code.push_string("; ");
             code.push_string("}");
             return code.to_string();
         };
-        for member in members then {
-            let field_name = self.codegen.sanitize_codegen_identifier(member.name);
-            if member.name == method_name then {
+        for slot_name in slot_names then {
+            let field_name = self.codegen.sanitize_codegen_identifier(slot_name);
+            if slot_name == method_name then {
                 code.push_string(method_field_type);
                 code.push_string("; ");
                 break;
@@ -4094,9 +4047,9 @@ given MIRFunctionCodeEmitter {
 
     /// A case is field-less when none of its parameters occupy storage
     /// (Void parameters are erased from the payload union).
-    enum_case_is_fieldless(self, params: List[EnumCaseParam]): Bool = {
+    enum_case_is_fieldless(self, params: List[MIREnumCaseField]): Bool = {
         for field in params then {
-            if not self.codegen.type_is_void(field.param_type) then {
+            if not self.codegen.type_is_void(field.field_type) then {
                 return false;
             };
         };
@@ -4195,7 +4148,7 @@ given MIRFunctionCodeEmitter {
         self,
         enum_type: Type,
         case_name: String,
-    ): Pair[Int, List[EnumCaseParam]] = {
+    ): Pair[Int, List[MIREnumCaseField]] = {
         let def_id = when enum_type in {
             .EnumType(id) then id,
             .GenericEnum(...) then self.codegen.find_type_def_id_by_layout_or_template(
@@ -4203,19 +4156,25 @@ given MIRFunctionCodeEmitter {
             ) or else DefId(UInt(0)),
             _ then DefId(UInt(0)),
         };
-        when self.codegen.context.get_enum_cases(def_id) in {
+        when self.codegen.concrete_enum_cases_from_program(def_id) in {
             .Some(cases) then {
                 let mutable index = 0;
                 for c in cases then {
                     if c.name == case_name then {
-                        return Pair[Int, List[EnumCaseParam]](index, c.params);
+                        return Pair[Int, List[MIREnumCaseField]](
+                            index,
+                            c.fields,
+                        );
                     };
                     index += 1;
                 };
             },
             .None() then {},
         };
-        return Pair[Int, List[EnumCaseParam]](0, List[EnumCaseParam].new());
+        return Pair[Int, List[MIREnumCaseField]](
+            0,
+            List[MIREnumCaseField].new(),
+        );
     };
 
     type_list_to_ref_list(self, args: List[Type]): List[Type] = {
@@ -4711,23 +4670,6 @@ private let join_strings(values: List[String], separator: String): String = {
 };
 
 given CodeGen {
-    receiver_owner_type_from_typed_params(self, params: List[TypedParam]): Option[Type] = {
-        let _ = self;
-        if params.is_empty() then {
-            return Option[Type].None();
-        };
-        let first_param = params[0];
-        if not (first_param.name == "self" or first_param.name == "source") then {
-            return Option[Type].None();
-        };
-        return when first_param.param_type in {
-            .ReferenceType(inner) or .MutableReferenceType(inner) or .BorrowedReferenceType(inner) or .MutableBorrowedReferenceType(inner) or .WeakReferenceType(inner) or .MutableWeakReferenceType(inner) then Option[Type].Some(
-                inner,
-            ),
-            _ then Option[Type].Some(first_param.param_type),
-        };
-    };
-
     public emit_mir_function_body(self, function: MIRFunction): MIRFunctionBodyText = {
         let saved_indent = self.indent;
         let saved_temp_var_counter = self.temp_var_counter;
@@ -4788,12 +4730,7 @@ given CodeGen {
             );
         };
 
-        let saved_owner_type = self.current_function_owner_type;
         let concrete_return_type = self.concretize_codegen_type(declared_return_type);
-        self.current_function_owner_type = when function.kind in {
-            .Given(target_type, _, _, _) then Option[Type].Some(target_type),
-            .Global() then self.receiver_owner_type_from_typed_params(function.params),
-        };
 
         {
             let return_c_type = self.c_type_name(concrete_return_type);
@@ -4829,7 +4766,6 @@ given CodeGen {
             self.buffer.push_string("}\n");
         };
 
-        self.current_function_owner_type = saved_owner_type;
         return;
     };
 };

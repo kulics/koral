@@ -42,7 +42,6 @@ public let c_name_collision_diagnostics(
     for global in program.globals then {
         collect_c_name_collision_entries(global, context, entries);
     };
-
     let mutable groups = Dict[String, List[CNameCollisionEntry]].new();
     for entry in entries then {
         if is_compiler_minted_c_name(entry.c_name) then {
@@ -53,7 +52,6 @@ public let c_name_collision_diagnostics(
         group.push(entry);
         groups.insert(entry.c_name, group);
     };
-
     let mutable reports = List[CNameCollisionReport].new();
     for group_pair in groups then {
         let c_name = group_pair.first;
@@ -190,7 +188,10 @@ private let push_plain_c_name_entry(
     def_id: DefId,
     out: List[CNameCollisionEntry],
 ): Void = {
-    let c_name = context.get_c_identifier(def_id) or else "T_\(def_id.id)";
+    let c_name = when context.get_cname(def_id) in {
+        .Some(name) then name,
+        .None() then context.get_c_identifier(def_id) or else "T_\(def_id.id)",
+    };
     push_c_name_entry(context, def_id, c_name, false, out);
 };
 
@@ -313,151 +314,5 @@ private let sort_c_name_reports(reports: List[CNameCollisionReport]): Void = {
             j -= 1;
         };
         i += 1;
-    };
-};
-
-given CodeGen {
-    find_def_id_by_name(self, name: String): Option[DefId] = {
-        let def_ids = self.def_ids_named(name);
-        return when def_ids.get(0) in {
-            .Some(def_id) then Option[DefId].Some(def_id),
-            .None() then Option[DefId].None(),
-        };
-    };
-
-    def_ids_for_name(self, name: String): List[DefId] = {
-        return self.def_ids_named(name);
-    };
-
-    spans_equal(self, left: SourceSpan, right: SourceSpan): Bool = {
-        return left.start.line == right.start.line and left.start.column == right.start.column and left.end.line == right.end.line and left.end.column == right.end.column;
-    };
-
-    def_id_has_span(self, def_id: DefId, span: SourceSpan): Bool = {
-        return if self.context.get_span(def_id) is .Some(def_span) then self.spans_equal(
-            def_span,
-            span,
-        ) else false;
-    };
-
-    find_function_def_id_by_name_and_span(
-        self,
-        name: String,
-        span: SourceSpan,
-    ): Option[DefId] = {
-        for def_id in self.def_ids_for_name(name) then {
-            if self.is_function_def_id(def_id) and self.def_id_has_span(def_id, span) then {
-                return Option[DefId].Some(def_id);
-            };
-        };
-        return Option[DefId].None();
-    };
-
-    find_variable_def_id_by_name_and_span(
-        self,
-        name: String,
-        span: SourceSpan,
-    ): Option[DefId] = {
-        for def_id in self.def_ids_for_name(name) then {
-            if self.is_variable_def_id(def_id) and self.def_id_has_span(def_id, span) then {
-                return Option[DefId].Some(def_id);
-            };
-        };
-        return Option[DefId].None();
-    };
-
-    find_function_def_id_by_name(self, name: String): Option[DefId] = {
-        let def_ids = self.def_ids_for_name(name);
-        for def_id in def_ids then {
-            if self.is_function_def_id(def_id) and self.has_c_identifier(def_id) then {
-                return Option[DefId].Some(def_id);
-            };
-        };
-        for def_id in def_ids then {
-            if self.is_function_def_id(def_id) then {
-                return Option[DefId].Some(def_id);
-            };
-        };
-        return Option[DefId].None();
-    };
-
-    find_variable_def_id_by_name(self, name: String): Option[DefId] = {
-        let def_ids = self.def_ids_for_name(name);
-        for def_id in def_ids then {
-            if self.is_variable_def_id(def_id) and self.has_c_identifier(def_id) then {
-                return Option[DefId].Some(def_id);
-            };
-        };
-        for def_id in def_ids then {
-            if self.is_variable_def_id(def_id) then {
-                return Option[DefId].Some(def_id);
-            };
-        };
-        return Option[DefId].None();
-    };
-
-    find_type_like_def_id_by_name(self, name: String): Option[DefId] = {
-        for def_id in self.def_ids_for_name(name) then {
-            if self.is_type_like_def_id(def_id) then {
-                return Option[DefId].Some(def_id);
-            };
-        };
-        return Option[DefId].None();
-    };
-
-    public lookup_struct_type_by_name(self, name: String): Option[Type] = {
-        for def_id in self.type_def_ids_named(name) then {
-            if self.is_struct_type_def_id(def_id) then {
-                return Option[Type].Some(Type.StructureType(def_id));
-            };
-        };
-        return Option[Type].None();
-    };
-
-    public lookup_struct_type_by_name_and_module(
-        self,
-        name: String,
-        module_path: List[String],
-    ): Option[Type] = {
-        let def_ids = self.type_def_ids_named(name);
-        for def_id in def_ids then {
-            if self.is_struct_type_def_id(def_id) and self.module_paths_equal(
-                self.context.get_module_path(def_id) or else List[String].new(),
-                module_path,
-            ) then {
-                return Option[Type].Some(Type.StructureType(def_id));
-            };
-        };
-        for def_id in def_ids then {
-            if self.is_struct_type_def_id(def_id) and self.has_c_identifier(def_id) then {
-                return Option[Type].Some(Type.StructureType(def_id));
-            };
-        };
-        for def_id in def_ids then {
-            if self.is_struct_type_def_id(def_id) then {
-                return Option[Type].Some(Type.StructureType(def_id));
-            };
-        };
-        return Option[Type].None();
-    };
-
-    is_struct_type_def_id(self, def_id: DefId): Bool = {
-        return if self.context.get_kind(def_id) is .Some(k) then k is .TypeDef(.Structure()) or is .GenericTemplate(.Structure())
-        else false;
-    };
-
-    is_type_like_def_id(self, def_id: DefId): Bool = {
-        return if self.context.get_kind(def_id) is .Some(k) then k is .TypeDef(_) or is .GenericTemplate(_)
-        else false;
-    };
-
-    is_function_def_id(self, def_id: DefId): Bool = {
-        return if self.context.get_kind(def_id) is .Some(k) then k is .Function()
-        else false;
-    };
-
-    is_variable_def_id(self, def_id: DefId): Bool = {
-        return if self.context.get_kind(def_id) is .Some(k) then k is .Variable()
-        else false;
     };
 };

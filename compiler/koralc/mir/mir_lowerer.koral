@@ -47,12 +47,12 @@ private let make_builder_program_view(
 ): MonomorphizedProgram = {
     return MonomorphizedProgram(
         List[TypedDecl].new(),
-        Dict[String, TraitDeclInfo].new(),
+        program.traits,
         List[VtableRequest].new(),
         program.receiver_method_dispatch,
         program.concrete_callables_by_def_id,
         program.static_method_by_key,
-        GenericTemplateRegistry.new(),
+        program.generic_templates,
         Scope.new_root(),
         ImportGraph.new(),
         MethodTable.new(),
@@ -150,6 +150,8 @@ public let lower_monomorphized_program_releasing_source(
         prepared.metadata_program.globals,
         functions,
         prepared.metadata_program.context,
+        prepared.metadata_program.type_layout_def_ids,
+        Dict[Type, Bool].new(),
         prepared.metadata_program.static_method_lookup,
         prepared.metadata_program.traits,
         trait_decl_index(prepared.metadata_program.traits),
@@ -169,6 +171,149 @@ public let lower_monomorphized_program_releasing_source(
 };
 
 given MIRLowerer {
+    private lower_foreign_initializer(
+        self,
+        expression: TypedExpr,
+    ): Option[MIRForeignInitializer] = {
+        return when expression.expr_kind in {
+            .IntegerLiteral(value) then Option[MIRForeignInitializer].Some(
+                MIRForeignInitializer.Constant(
+                    MIRConstant.Integer(value, expression.expr_type),
+                ),
+            ),
+            .FloatLiteral(value) then Option[MIRForeignInitializer].Some(
+                MIRForeignInitializer.Constant(
+                    MIRConstant.Float(value, expression.expr_type),
+                ),
+            ),
+            .BoolLiteral(value) then Option[MIRForeignInitializer].Some(
+                MIRForeignInitializer.Constant(MIRConstant.Boolean(value)),
+            ),
+            .Unary(op, inner) then when op in {
+                .Negate() then {
+                    when self.lower_foreign_initializer(inner) in {
+                        .Some(initializer) then {
+                            when initializer in {
+                                .Constant(.Integer(value, t)) then Option[MIRForeignInitializer].Some(
+                                    MIRForeignInitializer.Constant(
+                                        MIRConstant.Integer("-\(value)", t),
+                                    ),
+                                ),
+                                .Constant(.Float(value, t)) then Option[MIRForeignInitializer].Some(
+                                    MIRForeignInitializer.Constant(
+                                        MIRConstant.Float("-\(value)", t),
+                                    ),
+                                ),
+                                _ then self.unsupported_foreign_initializer(expression),
+                            }
+                        },
+                        .None() then Option[MIRForeignInitializer].None(),
+                    }
+                },
+                _ then self.unsupported_foreign_initializer(expression),
+            },
+            .CastExpr(_, inner) then self.lower_foreign_initializer(inner),
+            .IntrinsicCall(node) then when node in {
+                .NullPtr(_) then Option[MIRForeignInitializer].Some(
+                    MIRForeignInitializer.NullPointer(),
+                ),
+                _ then self.unsupported_foreign_initializer(expression),
+            },
+            _ then self.unsupported_foreign_initializer(expression),
+        };
+    };
+
+    private unsupported_foreign_initializer(
+        self,
+        expression: TypedExpr,
+    ): Option[MIRForeignInitializer] = {
+        let span = expression.span;
+        self.diagnostics.push(
+            make_diagnostic(
+                DiagnosticStage.Other(),
+                span.start.file or else "",
+                "unsupported foreign static initializer",
+                span,
+            ),
+        );
+        return Option[MIRForeignInitializer].None();
+    };
+
+    private mir_parameters(self, params: List[TypedParam]): List[MIRParameter] = {
+        let mutable result = List[MIRParameter].new();
+        for param in params then {
+            result.push(
+                MIRParameter(
+                    param.name,
+                    param.is_mutable,
+                    param.param_type,
+                    param.named,
+                ),
+            );
+        };
+        return result;
+    };
+
+    private mir_struct_fields(self, fields: List[TypedField]): List[MIRStructField] = {
+        let mutable result = List[MIRStructField].new();
+        for field in fields then {
+            result.push(
+                MIRStructField(
+                    field.access,
+                    field.name,
+                    field.is_mutable,
+                    field.field_type,
+                    field.named,
+                ),
+            );
+        };
+        return result;
+    };
+
+    private mir_enum_cases(self, cases: List[TypedEnumCase]): List[MIREnumCase] = {
+        let mutable result = List[MIREnumCase].new();
+        for case in cases then {
+            let mutable fields = List[MIREnumCaseField].new();
+            for field in case.fields then {
+                fields.push(
+                    MIREnumCaseField(
+                        field.name,
+                        field.field_type,
+                        field.named,
+                    ),
+                );
+            };
+            result.push(MIREnumCase(case.name, fields));
+        };
+        return result;
+    };
+
+    private build_type_layout_def_id_index(
+        self,
+        globals: List[MIRGlobal],
+    ): Dict[String, DefId] = {
+        let mutable result = Dict[String, DefId].new();
+        for global in globals then {
+            when global in {
+                .ForeignType(identifier)
+                or .ForeignStruct(identifier, _)
+                or .StructDeclaration(identifier, _)
+                or .EnumDeclaration(identifier, _) then {
+                    result.insert(
+                        "stable|\(stable_type_key(identifier.symbol_type))",
+                        identifier.def_id,
+                    );
+                    result.insert(
+                        "layout|\(self.context.get_layout_key(identifier.symbol_type))",
+                        identifier.def_id,
+                    );
+                },
+                _ then {},
+            };
+        };
+        return result;
+    };
+
     public new(program: MonomorphizedProgram, context: CompilerContext): MIRLowerer =
         MIRLowerer(
             program,
@@ -306,7 +451,7 @@ given MIRLowerer {
                     collected_globals.push(
                         MIRGlobal.ForeignFunction(
                             identifier,
-                            params,
+                            self.mir_parameters(params),
                             return_type,
                             when body in {
                                 .Some(_) then true,
@@ -323,14 +468,20 @@ given MIRLowerer {
                             identifier,
                             is_mutable,
                             decl_type,
-                            initializer,
+                            when initializer in {
+                                .Some(value) then self.lower_foreign_initializer(value),
+                                .None() then Option[MIRForeignInitializer].None(),
+                            },
                         ),
                     );
                 },
                 .ForeignTypeDecl(_, _, fields, _, identifier) then {
                     when fields in {
                         .Some(f) then collected_globals.push(
-                            MIRGlobal.ForeignStruct(identifier, f),
+                            MIRGlobal.ForeignStruct(
+                                identifier,
+                                self.mir_struct_fields(f),
+                            ),
                         ),
                         .None() then collected_globals.push(
                             MIRGlobal.ForeignType(identifier),
@@ -352,7 +503,12 @@ given MIRLowerer {
                 .FunctionDecl(_, _, params, return_type, body, _, identifier) then {
                     let kind = MIRFunctionKind.Global();
                     collected_globals.push(
-                        MIRGlobal.Function(identifier, params, return_type, kind),
+                        MIRGlobal.Function(
+                            identifier,
+                            self.mir_parameters(params),
+                            return_type,
+                            kind,
+                        ),
                     );
                     let _ = body;
                 },
@@ -360,7 +516,7 @@ given MIRLowerer {
                     collected_globals.push(
                         MIRGlobal.Function(
                             identifier,
-                            params,
+                            self.mir_parameters(params),
                             return_type,
                             MIRFunctionKind.Global(),
                         ),
@@ -368,11 +524,19 @@ given MIRLowerer {
                 },
                 .TypeStructDecl(_, _, fields, _, identifier) then {
                     collected_globals.push(
-                        MIRGlobal.StructDeclaration(identifier, fields),
+                        MIRGlobal.StructDeclaration(
+                            identifier,
+                            self.mir_struct_fields(fields),
+                        ),
                     );
                 },
                 .TypeEnumDecl(_, _, cases, _, _, identifier) then {
-                    collected_globals.push(MIRGlobal.EnumDeclaration(identifier, cases));
+                    collected_globals.push(
+                        MIRGlobal.EnumDeclaration(
+                            identifier,
+                            self.mir_enum_cases(cases),
+                        ),
+                    );
                 },
                 .GivenDecl(target_type, members, _) or .IntrinsicGivenDecl(target_type, members, _) then {
                     let mutable method_symbols = List[Symbol].new();
@@ -488,6 +652,8 @@ given MIRLowerer {
             collected_globals,
             List[MIRFunction].new(),
             self.context,
+            self.build_type_layout_def_id_index(collected_globals),
+            Dict[Type, Bool].new(),
             self.program.static_method_by_key,
             self.program.traits,
             trait_decl_index(self.program.traits),
@@ -521,17 +687,13 @@ given MIRLowerer {
         when node_ref in {
             .LetDecl(_, _, _, _, initializer, _, identifier) then {
                 let init_function = self.make_global_initializer_symbol(identifier);
-                let mutable context = self.context;
-                let source_initializer = context.take_concrete_global_initializer(
-                    identifier.def_id,
-                ) or else initializer;
                 self.pending_work_items.push(
                     MIRFunctionWorkItem(
                         init_function,
                         List[TypedParam].new(),
                         identifier.symbol_type,
                         MIRFunctionKind.Global(),
-                        source_initializer,
+                        initializer,
                     ),
                 );
             },
@@ -540,20 +702,13 @@ given MIRLowerer {
                 when body in {
                     .Some(body_expr) then {
                         if self.should_lower_function(identifier) then {
-                            let mutable context = self.context;
-                            let source_body = when context.take_concrete_function_body(
-                                identifier.def_id,
-                            ) in {
-                                .Some(existing_body) then existing_body,
-                                .None() then body_expr,
-                            };
                             self.pending_work_items.push(
                                 MIRFunctionWorkItem(
                                     identifier,
                                     params,
                                     return_type,
                                     MIRFunctionKind.Global(),
-                                    source_body,
+                                    body_expr,
                                 ),
                             );
                         };
@@ -578,51 +733,13 @@ given MIRLowerer {
                         },
                         .None() then MIRFunctionKind.Global(),
                     };
-                    let mutable context = self.context;
-                    let source_body = when context.take_concrete_function_body(
-                        identifier.def_id,
-                    ) in {
-                        .Some(existing_body) then existing_body,
-                        .None() then when context.take_concrete_function_source(
-                            identifier.def_id,
-                        ) in {
-                            .Some(source) then {
-                                let mutable checker = TypeChecker.new(
-                                    self.program.global_scope,
-                                    self.context,
-                                    source.source_file,
-                                );
-                                let rechecked = checker.recheck_concrete_function_body(
-                                    params,
-                                    return_type,
-                                    source,
-                                    self.program.import_graph,
-                                    self.program.generic_templates,
-                                    self.program.method_table,
-                                    self.program.trait_registry,
-                                    self.program.conformance_index,
-                                );
-                                if checker.has_errors() then {
-                                    self.diagnostics.merge(checker.storage.diagnostics);
-                                    body
-                                } else {
-                                    Monomorphizer.resolve_program_body_expression(
-                                        self.program,
-                                        self.context,
-                                        rechecked,
-                                    )
-                                }
-                            },
-                            .None() then body,
-                        },
-                    };
                     self.pending_work_items.push(
                         MIRFunctionWorkItem(
                             identifier,
                             params,
                             return_type,
                             kind,
-                            source_body,
+                            body,
                         ),
                     );
                 };
@@ -637,8 +754,7 @@ given MIRLowerer {
                 let mutable methods_reversed = List[MIRFunctionWorkItem].new();
                 for member_ref in members then {
                     let symbol = self.make_given_member_symbol(member_ref);
-                    let mutable context = self.context;
-                    when context.take_concrete_given_member_body(member_ref.def_id) in {
+                    when member_ref.body in {
                         .Some(body) then {
                             if self.should_lower_function(symbol) then {
                                 methods_reversed.push(
@@ -652,66 +768,7 @@ given MIRLowerer {
                                 );
                             };
                         },
-                        .None() then when context.take_concrete_given_member_source(
-                            member_ref.def_id,
-                        ) in {
-                            .Some(source) then {
-                                if self.should_lower_function(symbol) then {
-                                    let mutable checker = TypeChecker.new(
-                                        self.program.global_scope,
-                                        self.context,
-                                        source.source_file,
-                                    );
-                                    let rebuilt = checker.recheck_concrete_given_member_body(
-                                        target_type,
-                                        member_ref.params,
-                                        member_ref.return_type,
-                                        source,
-                                        self.program.import_graph,
-                                        self.program.generic_templates,
-                                        self.program.method_table,
-                                        self.program.trait_registry,
-                                        self.program.conformance_index,
-                                    );
-                                    if checker.has_errors() then {
-                                        self.diagnostics.merge(
-                                            checker.storage.diagnostics,
-                                        );
-                                    } else {
-                                        let resolved_body = Monomorphizer.resolve_program_body_expression(
-                                            self.program,
-                                            self.context,
-                                            rebuilt,
-                                        );
-                                        methods_reversed.push(
-                                            MIRFunctionWorkItem(
-                                                symbol,
-                                                member_ref.params,
-                                                member_ref.return_type,
-                                                kind,
-                                                resolved_body,
-                                            ),
-                                        );
-                                    };
-                                };
-                            },
-                            .None() then when member_ref.body in {
-                                .Some(body) then {
-                                    if self.should_lower_function(symbol) then {
-                                        methods_reversed.push(
-                                            MIRFunctionWorkItem(
-                                                symbol,
-                                                member_ref.params,
-                                                member_ref.return_type,
-                                                kind,
-                                                body,
-                                            ),
-                                        );
-                                    };
-                                },
-                                .None() then {},
-                            },
-                        },
+                        .None() then {},
                     };
                 };
                 while not methods_reversed.is_empty() then {
@@ -732,8 +789,7 @@ given MIRLowerer {
                 let mutable methods_reversed = List[MIRFunctionWorkItem].new();
                 for member_ref in members then {
                     let symbol = self.make_given_member_symbol(member_ref);
-                    let mutable context = self.context;
-                    when context.take_concrete_given_member_body(member_ref.def_id) in {
+                    when member_ref.body in {
                         .Some(body) then {
                             if self.should_lower_function(symbol) then {
                                 methods_reversed.push(
@@ -747,66 +803,7 @@ given MIRLowerer {
                                 );
                             };
                         },
-                        .None() then when context.take_concrete_given_member_source(
-                            member_ref.def_id,
-                        ) in {
-                            .Some(source) then {
-                                if self.should_lower_function(symbol) then {
-                                    let mutable checker = TypeChecker.new(
-                                        self.program.global_scope,
-                                        self.context,
-                                        source.source_file,
-                                    );
-                                    let rebuilt = checker.recheck_concrete_given_member_body(
-                                        target_type,
-                                        member_ref.params,
-                                        member_ref.return_type,
-                                        source,
-                                        self.program.import_graph,
-                                        self.program.generic_templates,
-                                        self.program.method_table,
-                                        self.program.trait_registry,
-                                        self.program.conformance_index,
-                                    );
-                                    if checker.has_errors() then {
-                                        self.diagnostics.merge(
-                                            checker.storage.diagnostics,
-                                        );
-                                    } else {
-                                        let resolved_body = Monomorphizer.resolve_program_body_expression(
-                                            self.program,
-                                            self.context,
-                                            rebuilt,
-                                        );
-                                        methods_reversed.push(
-                                            MIRFunctionWorkItem(
-                                                symbol,
-                                                member_ref.params,
-                                                member_ref.return_type,
-                                                kind,
-                                                resolved_body,
-                                            ),
-                                        );
-                                    };
-                                };
-                            },
-                            .None() then when member_ref.body in {
-                                .Some(body) then {
-                                    if self.should_lower_function(symbol) then {
-                                        methods_reversed.push(
-                                            MIRFunctionWorkItem(
-                                                symbol,
-                                                member_ref.params,
-                                                member_ref.return_type,
-                                                kind,
-                                                body,
-                                            ),
-                                        );
-                                    };
-                                },
-                                .None() then {},
-                            },
-                        },
+                        .None() then {},
                     };
                 };
                 while not methods_reversed.is_empty() then {
@@ -823,8 +820,7 @@ given MIRLowerer {
                 let mutable methods_reversed = List[MIRFunctionWorkItem].new();
                 for member_ref in members then {
                     let symbol = self.make_given_member_symbol(member_ref);
-                    let mutable context = self.context;
-                    when context.take_concrete_given_member_body(member_ref.def_id) in {
+                    when member_ref.body in {
                         .Some(body) then {
                             if self.should_lower_function(symbol) then {
                                 methods_reversed.push(
@@ -838,66 +834,7 @@ given MIRLowerer {
                                 );
                             };
                         },
-                        .None() then when context.take_concrete_given_member_source(
-                            member_ref.def_id,
-                        ) in {
-                            .Some(source) then {
-                                if self.should_lower_function(symbol) then {
-                                    let mutable checker = TypeChecker.new(
-                                        self.program.global_scope,
-                                        self.context,
-                                        source.source_file,
-                                    );
-                                    let rebuilt = checker.recheck_concrete_given_member_body(
-                                        target_type,
-                                        member_ref.params,
-                                        member_ref.return_type,
-                                        source,
-                                        self.program.import_graph,
-                                        self.program.generic_templates,
-                                        self.program.method_table,
-                                        self.program.trait_registry,
-                                        self.program.conformance_index,
-                                    );
-                                    if checker.has_errors() then {
-                                        self.diagnostics.merge(
-                                            checker.storage.diagnostics,
-                                        );
-                                    } else {
-                                        let resolved_body = Monomorphizer.resolve_program_body_expression(
-                                            self.program,
-                                            self.context,
-                                            rebuilt,
-                                        );
-                                        methods_reversed.push(
-                                            MIRFunctionWorkItem(
-                                                symbol,
-                                                member_ref.params,
-                                                member_ref.return_type,
-                                                kind,
-                                                resolved_body,
-                                            ),
-                                        );
-                                    };
-                                };
-                            },
-                            .None() then when member_ref.body in {
-                                .Some(body) then {
-                                    if self.should_lower_function(symbol) then {
-                                        methods_reversed.push(
-                                            MIRFunctionWorkItem(
-                                                symbol,
-                                                member_ref.params,
-                                                member_ref.return_type,
-                                                kind,
-                                                body,
-                                            ),
-                                        );
-                                    };
-                                },
-                                .None() then {},
-                            },
-                        },
+                        .None() then {},
                     };
                 };
                 while not methods_reversed.is_empty() then {
@@ -986,8 +923,9 @@ given MIRLowerer {
             identifier.symbol_type,
         false);
         let mutable context = self.context;
-        return context.create_symbol(
-            "__mir_global_init_\(identifier.def_id.id)",
+        let name = "__mir_global_init_\(identifier.def_id.id)";
+        let symbol = context.create_symbol(
+            name,
             self.context.get_module_path(identifier.def_id) or else List[String].new(),
             self.context.get_source_file(identifier.def_id) or else "<mir_global_init>",
             function_type,
@@ -997,6 +935,8 @@ given MIRLowerer {
             unknown_span(),
             false,
         );
+        context.set_cname(symbol.def_id, name);
+        return symbol;
     };
 
     make_given_member_symbol(self, member: TypedGivenMember): Symbol = {
@@ -1064,7 +1004,11 @@ given MIRLowerer {
             .Some(witness) then {
                 for slot in witness.requirement_slots then {
                     methods.push(
-                        self.make_trait_vtable_method_from_requirement_slot(slot),
+                        self.make_trait_vtable_method_from_requirement_slot(
+                            request,
+                            slot,
+                            witness,
+                        ),
                     );
                 };
                 return methods;
@@ -1082,14 +1026,16 @@ given MIRLowerer {
             ordered_members,
         );
         for member in ordered_members then {
-            methods.push(self.make_trait_vtable_method(member));
+            methods.push(self.make_trait_vtable_method(request, member));
         };
         return methods;
     };
 
     make_trait_vtable_method_from_requirement_slot(
         self,
+        request: VtableRequest,
         slot: RequirementSlot,
+        witness: ConformanceWitness,
     ): MIRTraitVTableMethod = {
         let mutable parameters = List[MIRTraitVTableParameter].new();
         for parameter in slot.parameters then {
@@ -1103,11 +1049,72 @@ given MIRLowerer {
         };
         return MIRTraitVTableMethod(
             slot.trait_method_def_id,
+            self.resolve_vtable_implementation_from_witness(
+                request.concrete_type,
+                CanonicalTraitRef(
+                    request.trait_name,
+                    request.trait_def_id,
+                    request.trait_type_args,
+                ),
+                witness,
+                slot.trait_method_def_id,
+                slot.method_name,
+                Set[String].new(),
+            ) or else def_id_invalid(),
             slot.method_name,
             Option[Type].Some(slot.return_type),
             parameters,
             self.requirement_slot_self_by_value(slot),
         );
+    };
+
+    resolve_vtable_implementation_from_witness(
+        self,
+        concrete_type: Type,
+        trait_ref: CanonicalTraitRef,
+        witness: ConformanceWitness,
+        trait_method_def_id: DefId,
+        method_name: String,
+        visited: Set[String],
+    ): Option[DefId] = {
+        let key = trait_ref.key(concrete_type);
+        if visited.contains(key) then {
+            return Option[DefId].None();
+        };
+        visited.insert(key);
+        when witness.local_implementation_def_ids_by_trait_method_def_id.get(
+            trait_method_def_id,
+        ) in {
+            .Some(def_id) then return Option[DefId].Some(def_id),
+            .None() then {},
+        };
+        if not trait_method_def_id.is_valid() then {
+            when witness.local_implementation_def_ids_by_method_name.get(method_name) in {
+                .Some(def_id) then return Option[DefId].Some(def_id),
+                .None() then {},
+            };
+        };
+        for parent_ref in witness.direct_parent_trait_refs then {
+            when self.program.conformance_witnesses.get(
+                parent_ref.key(concrete_type),
+            ) in {
+                .Some(parent_witness) then {
+                    when self.resolve_vtable_implementation_from_witness(
+                        concrete_type,
+                        parent_ref,
+                        parent_witness,
+                        trait_method_def_id,
+                        method_name,
+                        visited,
+                    ) in {
+                        .Some(def_id) then return Option[DefId].Some(def_id),
+                        .None() then {},
+                    };
+                },
+                .None() then {},
+            };
+        };
+        return Option[DefId].None();
     };
 
     requirement_slot_self_by_value(self, slot: RequirementSlot): Bool = {
@@ -1124,6 +1131,91 @@ given MIRLowerer {
             or .PointerType(_) or .MutablePointerType(_) then false,
             _ then true,
         };
+    };
+
+    mir_vtable_receiver_type(self, t: Type): Type = {
+        return when t in {
+            .ReferenceType(inner)
+            or .MutableReferenceType(inner)
+            or .BorrowedReferenceType(inner)
+            or .MutableBorrowedReferenceType(inner)
+            or .WeakReferenceType(inner)
+            or .MutableWeakReferenceType(inner)
+            or .PointerType(inner)
+            or .MutablePointerType(inner) then self.mir_vtable_receiver_type(inner),
+            _ then t,
+        };
+    };
+
+    mir_trait_is_self_or_ancestor(self, trait_id: DefId, root_trait_id: DefId): Bool = {
+        let mutable pending = List[DefId].new();
+        let mutable visited = Set[UInt].new();
+        pending.push(root_trait_id);
+        while not pending.is_empty() then {
+            let current = pending.pop().unwrap();
+            if visited.contains(current.id) then {
+                continue;
+            };
+            visited.insert(current.id);
+            if current == trait_id then {
+                return true;
+            };
+            when self.program.trait_by_def_id(current) in {
+                .Some(info) then {
+                    for parent in info.parent_traits then {
+                        pending.push(parent.def_id);
+                    };
+                },
+                .None() then {},
+            };
+        };
+        return false;
+    };
+
+    resolve_vtable_implementation_def_id(
+        self,
+        concrete_type: Type,
+        trait_def_id: DefId,
+        trait_method_def_id: DefId,
+        method_name: String,
+    ): Option[DefId] = {
+        let normalized_receiver = self.mir_vtable_receiver_type(concrete_type);
+        for entry in self.program.concrete_callables_by_def_id.iterator() then {
+            let info = entry.second;
+            if info.logical_name != method_name then {
+                continue;
+            };
+            let owner_type = when info.owner_type in {
+                .Some(t) then t,
+                .None() then continue,
+            };
+            if stable_type_key(self.mir_vtable_receiver_type(owner_type))
+                != stable_type_key(normalized_receiver) then {
+                continue;
+            };
+            let trait_matches = when info.trait_conformance_def_id in {
+                .Some(candidate_trait_id) then self.mir_trait_is_self_or_ancestor(
+                    candidate_trait_id,
+                    trait_def_id,
+                ),
+                .None() then false,
+            };
+            if not trait_matches then {
+                continue;
+            };
+            when self.program.receiver_method_dispatch.get(info.def_id) in {
+                .Some(dispatch) then when dispatch.trait_method_def_id in {
+                    .Some(identity) then if identity == trait_method_def_id then {
+                        return Option[DefId].Some(info.def_id);
+                    },
+                    .None() then if not trait_method_def_id.is_valid() then {
+                        return Option[DefId].Some(info.def_id);
+                    },
+                },
+                .None() then {},
+            };
+        };
+        return Option[DefId].None();
     };
 
     type_module_path(self, t: Type): List[String] = {
@@ -1535,7 +1627,11 @@ given MIRLowerer {
         );
     };
 
-    make_trait_vtable_method(self, member: TypedTraitMember): MIRTraitVTableMethod = {
+    make_trait_vtable_method(
+        self,
+        request: VtableRequest,
+        member: TypedTraitMember,
+    ): MIRTraitVTableMethod = {
         let mutable params = List[MIRTraitVTableParameter].new();
         let mutable first = true;
         let mutable self_by_value = false;
@@ -1560,6 +1656,12 @@ given MIRLowerer {
         };
         return MIRTraitVTableMethod(
             member.def_id,
+            self.resolve_vtable_implementation_def_id(
+                request.concrete_type,
+                request.trait_def_id,
+                member.def_id,
+                member.name,
+            ) or else def_id_invalid(),
             member.name,
             Option[Type].Some(member.return_type),
             params,

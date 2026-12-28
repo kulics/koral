@@ -311,56 +311,21 @@ given CodeGen {
         };
         self.expand_call_edges(keep, worklist, by_name);
 
-        // 见证根：codegen 按 vtable 请求解析出的实现必须全部保留，否则见证
-        // 调用是链接期悬空。请求 = 全局 .TraitVTable 条目 + 保留函数体里的
-        // 显式/隐式 trait-object 转换。全局请求收一次；函数只在首次变得可达
-        // 时走同一条 per-function 收集逻辑，避免每轮重扫全部 retained 函数。
-        // 见证解析连同父 trait 一并收根。
-        let mutable seen_witness_keys = Set[String].new();
-        let mutable scanned_vtable_functions = Set[UInt].new();
-
-        let saved_functions = self.program.functions;
-        self.program.functions = List[MIRFunction].new();
-        let mutable requests = self.collect_mir_vtable_codegen_requests();
-        self.program.functions = saved_functions;
-
-        while true then {
-            for request in requests then {
-                self.note_witness_roots(
-                    request.concrete_type,
-                    request.trait_name,
-                    request.trait_def_id,
-                    request.trait_type_args,
-                    keep,
-                    worklist,
-                    seen_witness_keys,
-                );
-            };
-            requests = List[VtableCodegenRequest].new();
-
-            self.expand_call_edges(keep, worklist, by_name);
-
-            let mutable scanned_any = false;
-            let mutable function_ordinal = UInt(0);
-            for function in self.program.functions then {
-                let c_name = self.callable_c_name(function.identifier);
-                if keep.contains(c_name)
-                    and not scanned_vtable_functions.contains(function_ordinal) then {
-                    scanned_vtable_functions.insert(function_ordinal);
-                    let _ =
-                        self.collect_mir_vtable_codegen_requests_for_function(
-                            function,
-                            requests,
+        for global in self.program.globals then {
+            when global in {
+                .TraitVTable(vtable) then {
+                    for method in vtable.methods then {
+                        self.note_witness_def_id(
+                            method.implementation_def_id,
+                            keep,
+                            worklist,
                         );
-                    scanned_any = true;
-                };
-                function_ordinal += 1;
-            };
-
-            if not scanned_any and requests.is_empty() then {
-                break;
+                    };
+                },
+                _ then {},
             };
         };
+        self.expand_call_edges(keep, worklist, by_name);
 
         let mutable kept_functions = List[MIRFunction].new();
         for function in self.program.functions then {
@@ -407,47 +372,6 @@ given CodeGen {
                 },
                 .None() then {},
             };
-        };
-    };
-
-    /// (concrete type, trait) 的见证实现与父 trait 见证实现全部入根。
-    private note_witness_roots(
-        self,
-        concrete_type: Type,
-        trait_name: String,
-        trait_def_id: DefId,
-        trait_type_args: List[Type],
-        keep: Set[String],
-        worklist: List[String],
-        seen: Set[String],
-    ): Void = {
-        let trait_ref = CanonicalTraitRef(trait_name, trait_def_id, trait_type_args);
-        let key = trait_ref.key(concrete_type);
-        if seen.contains(key) then {
-            return;
-        };
-        seen.insert(key);
-        when self.program.conformance_witnesses.get(key) in {
-            .Some(witness) then {
-                for entry in witness.local_implementation_def_ids_by_method_name then {
-                    self.note_witness_def_id(entry.second, keep, worklist);
-                };
-                for entry in witness.local_implementation_def_ids_by_trait_method_def_id then {
-                    self.note_witness_def_id(entry.second, keep, worklist);
-                };
-                for parent in witness.direct_parent_trait_refs then {
-                    self.note_witness_roots(
-                        concrete_type,
-                        parent.trait_name,
-                        parent.trait_def_id,
-                        parent.trait_type_args,
-                        keep,
-                        worklist,
-                        seen,
-                    );
-                };
-            },
-            .None() then {},
         };
     };
 

@@ -59,6 +59,50 @@ given MIRFunctionBuilder {
         };
     };
 
+    collect_trait_vtable_slot_names(
+        self,
+        trait_def_id: DefId,
+        slots: List[String],
+        seen_methods: Set[String],
+        visited_traits: Set[UInt],
+    ): Void = {
+        if visited_traits.contains(trait_def_id.id) then {
+            return;
+        };
+        visited_traits.insert(trait_def_id.id);
+        for entry in self.program.traits.iterator() then {
+            if entry.second.def_id != trait_def_id then {
+                continue;
+            };
+            for parent in entry.second.parent_traits then {
+                self.collect_trait_vtable_slot_names(
+                    parent.def_id,
+                    slots,
+                    seen_methods,
+                    visited_traits,
+                );
+            };
+            for member in entry.second.raw_members then {
+                if not seen_methods.contains(member.name) then {
+                    seen_methods.insert(member.name);
+                    slots.push(member.name);
+                };
+            };
+            break;
+        };
+    };
+
+    trait_vtable_slot_names(self, trait_def_id: DefId): List[String] = {
+        let mutable slots = List[String].new();
+        self.collect_trait_vtable_slot_names(
+            trait_def_id,
+            slots,
+            Set[String].new(),
+            Set[UInt].new(),
+        );
+        return slots;
+    };
+
     lower_binary(
         self,
         left: TypedExpr,

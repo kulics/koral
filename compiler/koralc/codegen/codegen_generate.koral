@@ -41,7 +41,7 @@ private let trace_codegen_step(message: String): Void = {
     };
 };
 
-type ForeignFunctionPrototype(name: String, params: List[TypedParam], return_type: Type);
+type ForeignFunctionPrototype(name: String, params: List[MIRParameter], return_type: Type);
 
 /// The declarations `koral_exports.h` needs around its prototypes (see
 /// `generate_exports_header`): typedef-form names for opaque foreign types,
@@ -1007,12 +1007,12 @@ given CodeGen {
     /// foreign 变量的静态初始化器文本。初值限常量字面量（cffi-design.md §B）：
     /// C 的静态初始化器必须是常量表达式。Float32 带 `f` 后缀（同
     /// `float_constant_literal` 的理由）。
-    foreign_static_initializer_text(self, init: TypedExpr): String = {
-        return when init.expr_kind in {
-            .IntegerLiteral(value) then self.integer_constant_literal(value),
-            .FloatLiteral(value) then {
+    foreign_static_initializer_text(self, init: MIRForeignInitializer): String = {
+        return when init in {
+            .Constant(.Integer(value, _)) then self.integer_constant_literal(value),
+            .Constant(.Float(value, constant_type)) then {
                 let base = self.sanitize_c_numeric_literal(value);
-                if init.expr_type is not .Float32Type() then {
+                if constant_type is not .Float32Type() then {
                     base
                 } else {
                     if base.contains(".") or base.contains("e") or base.contains("E") then {
@@ -1022,20 +1022,9 @@ given CodeGen {
                     }
                 }
             },
-            .BoolLiteral(value) then if value then "1" else "0",
-            .Unary(op, inner) then (when op in {
-                .Negate() then "-" + self.foreign_static_initializer_text(inner),
-                _ then panic("unsupported foreign static initializer"),
-            }),
-            .CastExpr(_, inner) then self.foreign_static_initializer_text(inner),
-            .IntrinsicCall(inner) then (when inner in {
-                .NullPtr(_) then "NULL",
-                _ then panic("unsupported foreign static initializer"),
-            }),
-            // Sema and the parser whitelist admit only the shapes above; a
-            // wrong C initializer is silent miscompilation, so anything else
-            // is an internal error, not a zero.
-            _ then panic("unsupported foreign static initializer"),
+            .Constant(.Boolean(value)) then if value then "1" else "0",
+            .NullPointer() then "NULL",
+            .Constant(_) then panic("unsupported foreign static initializer"),
         };
     };
 
@@ -1288,9 +1277,7 @@ given CodeGen {
                     "codegen-fn \(emitted_count.to_string()) " + self.context.symbol_name(
                         function.identifier,
                     ) + " ctype=" + self.c_type_name_cache.count().to_string() + " cname=" + self.callable_c_name_cache.count(
-                    ).to_string() + " emitted=" + self.emitted_function_names.count().to_string(
-                    ) + " ownercache=" + self.current_owner_callable_c_name_cache.count().to_string(
-                    ),
+                    ).to_string() + " emitted=" + self.emitted_function_names.count().to_string(),
                 );
             };
             let module_key = self.generated_c_module_key(function.identifier);
@@ -1332,7 +1319,7 @@ given CodeGen {
     emit_declared_function_declaration(
         self,
         identifier: Symbol,
-        params: List[TypedParam],
+        params: List[MIRParameter],
         return_type: Type,
         emitted: Set[String],
     ): Void = {
@@ -1492,8 +1479,8 @@ given CodeGen {
 
     // ── 辅助：构建参数列表字符串 ──────────────────────────────────────────────
 
-    /// 将 [TypedParam]List 转换为 C 参数声明字符串
-    public build_param_list(self, params: List[TypedParam]): String = {
+    /// 将 [MIRParameter]List 转换为 C 参数声明字符串
+    public build_param_list(self, params: List[MIRParameter]): String = {
         if params.is_empty() then {
             return "void";
         };
@@ -1516,7 +1503,7 @@ given CodeGen {
     };
 
     // 只生成参数类型（不带参数名），用于函数声明
-    public build_param_type_list(self, params: List[TypedParam]): String = {
+    public build_param_type_list(self, params: List[MIRParameter]): String = {
         if params.is_empty() then {
             return "void";
         };
@@ -1603,7 +1590,7 @@ given CodeGen {
     /// 检查参数列表是否包含泛型参数
     ///
     /// Requirements: 13.2
-    params_contain_generic(self, params: List[TypedParam]): Bool = {
+    params_contain_generic(self, params: List[MIRParameter]): Bool = {
         for p in params then {
             if self.type_contains_generic(p.param_type) then {
                 return true;

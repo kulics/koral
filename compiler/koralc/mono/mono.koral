@@ -7,7 +7,6 @@ using "koralc/semantic" { ... };
 
 using "std/container" { ... };
 using "std/os" { env };
-using "./codegen_view.koral";
 using "./mono_types.koral";
 using "./mono_functions.koral";
 using "./mono_type_identity.koral";
@@ -1978,7 +1977,7 @@ given Monomorphizer {
         let remapped_witnesses = self.remap_conformance_witnesses(
             self.storage.conformance_witnesses,
         );
-        return MonomorphizedProgram(
+        let mutable program = MonomorphizedProgram(
             self.storage.generated_nodes,
             self.storage.generic_templates.traits,
             self.storage.vtable_requests,
@@ -1996,6 +1995,8 @@ given Monomorphizer {
             self.storage.extension_method_def_ids_by_identity,
             self.storage.remapped_function_def_ids,
         );
+        self.materialize_cached_program_bodies(program);
+        return program;
     };
 
     remap_conformance_witnesses(
@@ -2130,7 +2131,7 @@ given Monomorphizer {
     // Resolve types in a body expression using the program's monomorphization context.
     // This is used for rechecking concrete function/initializer bodies that were
     // deferred during the initial monomorphization pass.
-    public resolve_program_body_expression(
+    private resolve_program_body_expression(
         program: MonomorphizedProgram,
         context: CompilerContext,
         expr: TypedExpr,
@@ -2246,6 +2247,167 @@ given Monomorphizer {
             program.merge_remapped_function_def_ids(entry.first, entry.second);
         };
         return resolved;
+    };
+
+    private materialize_cached_given_members(
+        self,
+        members: List[TypedGivenMember],
+    ): List[TypedGivenMember] = {
+        let mutable result = List[TypedGivenMember].new();
+        for member in members then {
+            let body = when self.storage.context.take_concrete_given_member_body(
+                member.def_id,
+            ) in {
+                .Some(cached) then Option[TypedExpr].Some(cached),
+                .None() then member.body,
+            };
+            result.push(
+                TypedGivenMember(
+                    member.def_id,
+                    member.name,
+                    member.params,
+                    member.return_type,
+                    body,
+                    member.trait_method_def_id,
+                ),
+            );
+        };
+        return result;
+    };
+
+    private materialize_cached_program_bodies(
+        self,
+        program: MonomorphizedProgram,
+    ): Void = {
+        let mutable index = 0;
+        while index < program.global_nodes.count() then {
+            let node = program.global_nodes[index];
+            program.global_nodes[index] = when node in {
+                .FunctionDecl(access, name, params, return_type, body, span, identifier) then {
+                    let final_body = self.storage.context.take_concrete_function_body(
+                        identifier.def_id,
+                    ) or else body;
+                    TypedDecl.FunctionDecl(
+                        access,
+                        name,
+                        params,
+                        return_type,
+                        final_body,
+                        span,
+                        identifier,
+                    )
+                },
+                .ForeignFunctionDecl(access, name, params, return_type, body, span, identifier) then {
+                    let final_body = when body in {
+                        .Some(existing_body) then when self.storage.context.take_concrete_function_body(
+                            identifier.def_id,
+                        ) in {
+                            .Some(cached) then Option[TypedExpr].Some(cached),
+                            .None() then Option[TypedExpr].Some(existing_body),
+                        },
+                        .None() then Option[TypedExpr].None(),
+                    };
+                    TypedDecl.ForeignFunctionDecl(
+                        access,
+                        name,
+                        params,
+                        return_type,
+                        final_body,
+                        span,
+                        identifier,
+                    )
+                },
+                .LetDecl(access, name, is_mutable, decl_type, initializer, span, identifier) then {
+                    let final_initializer = self.storage.context.take_concrete_global_initializer(
+                        identifier.def_id,
+                    ) or else initializer;
+                    TypedDecl.LetDecl(
+                        access,
+                        name,
+                        is_mutable,
+                        decl_type,
+                        final_initializer,
+                        span,
+                        identifier,
+                    )
+                },
+                .GivenDecl(target_type, members, span) then TypedDecl.GivenDecl(
+                    target_type,
+                    self.materialize_cached_given_members(members),
+                    span,
+                ),
+                .GivenTraitDecl(target_type, trait_name, trait_args, members, span, trait_def_id) then TypedDecl.GivenTraitDecl(
+                    target_type,
+                    trait_name,
+                    trait_args,
+                    self.materialize_cached_given_members(members),
+                    span,
+                    trait_def_id,
+                ),
+                .IntrinsicGivenDecl(target_type, members, span) then TypedDecl.IntrinsicGivenDecl(
+                    target_type,
+                    self.materialize_cached_given_members(members),
+                    span,
+                ),
+                _ then node,
+            };
+            index += 1;
+        };
+
+        let mutable deduplicated = List[TypedDecl].new();
+        let mutable index_by_def_id = Dict[UInt, Int].new();
+        for node in program.global_nodes then {
+            when decl_def_id(node) in {
+                .Some(def_id) then {
+                    when index_by_def_id.get(def_id.id) in {
+                        .Some(existing_index) then {
+                            if self.mono_body_materialization_score(node)
+                                > self.mono_body_materialization_score(
+                                    deduplicated[existing_index],
+                                ) then {
+                                deduplicated[existing_index] = node;
+                            };
+                        },
+                        .None() then {
+                            index_by_def_id.insert(def_id.id, deduplicated.count());
+                            deduplicated.push(node);
+                        },
+                    };
+                },
+                .None() then deduplicated.push(node),
+            };
+        };
+        program.global_nodes = deduplicated;
+    };
+
+    private mono_body_materialization_score(self, node: TypedDecl): Int = {
+        let _ = self;
+        return when node in {
+            .FunctionDecl(_, _, _, _, body, _, _) then if body.expr_kind is .IntegerLiteral(
+                "0",
+            ) and body.span == unknown_span() then 0 else 2,
+            .ForeignFunctionDecl(_, _, _, _, body, _, _) then when body in {
+                .Some(expression) then if expression.expr_kind is .IntegerLiteral(
+                    "0",
+                ) and expression.span == unknown_span() then 0 else 2,
+                .None() then 1,
+            },
+            .LetDecl(_, _, _, _, initializer, _, _) then if initializer.expr_kind is .IntegerLiteral(
+                "0",
+            ) and initializer.span == unknown_span() then 0 else 2,
+            .GivenDecl(_, members, _)
+            or .GivenTraitDecl(_, _, _, members, _, _)
+            or .IntrinsicGivenDecl(_, members, _) then {
+                let mutable score = 0;
+                for member in members then {
+                    if member.body is .Some(_) then {
+                        score += 1;
+                    };
+                };
+                score
+            },
+            _ then 1,
+        };
     };
 
     // ── Stub methods (implemented in later tasks) ─────────────────────────────
@@ -2953,7 +3115,7 @@ given Monomorphizer {
                                 m_ref.def_id.id,
                                 self.codegen_compose_method_c_name(
                                     type_c_name,
-                                    method_name,
+                                    method_name + "_d\(m_ref.def_id.id)",
                                 ),
                             );
                         };

@@ -21,9 +21,7 @@ public type mutable CompilerContext(
     protected mutable def_id_map: DefIdMap,
     protected mutable concrete_global_initializers: Dict[UInt, TypedExpr],
     protected mutable concrete_function_bodies: Dict[UInt, TypedExpr],
-    protected mutable concrete_function_sources: Dict[UInt, ConcreteExprSource],
     protected mutable concrete_given_member_bodies: Dict[UInt, TypedExpr],
-    protected mutable concrete_given_member_sources: Dict[UInt, ConcreteExprSource],
     protected mutable method_param_specs: Dict[MethodOwner, Dict[String, List[FunctionParamSpec]]],
     // 由定义域完成一次定型的默认值。`SourceSpan` 可唯一定位原始 Expr，
     // Mono/MIR 不再在调用域重新解析名称，只复用此处的 TypedExpr。
@@ -54,22 +52,13 @@ public type mutable CompilerContext(
     protected mutable unsafe_intrinsic_names: Set[String],
 );
 
-public type ConcreteExprSource(
-    protected body: Expr,
-    protected source_file: String,
-    protected package_id: String,
-    protected module_path: List[String],
-);
-
 given CompilerContext {
     public new(): CompilerContext = {
         return CompilerContext(
             DefIdMap.new(),
             Dict[UInt, TypedExpr].new(),
             Dict[UInt, TypedExpr].new(),
-            Dict[UInt, ConcreteExprSource].new(),
             Dict[UInt, TypedExpr].new(),
-            Dict[UInt, ConcreteExprSource].new(),
             Dict[MethodOwner, Dict[String, List[FunctionParamSpec]]].new(),
             Dict[SourceSpan, DefaultLiteralRecord].new(),
             Dict[Type, String].new(),
@@ -103,9 +92,7 @@ given CompilerContext {
             map,
             Dict[UInt, TypedExpr].new(),
             Dict[UInt, TypedExpr].new(),
-            Dict[UInt, ConcreteExprSource].new(),
             Dict[UInt, TypedExpr].new(),
-            Dict[UInt, ConcreteExprSource].new(),
             Dict[MethodOwner, Dict[String, List[FunctionParamSpec]]].new(),
             Dict[SourceSpan, DefaultLiteralRecord].new(),
             Dict[Type, String].new(),
@@ -1447,7 +1434,7 @@ given CompilerContext {
                 canonical.push_string(template_name);
                 if not arg_keys.is_empty() then {
                     canonical.push_byte('_');
-                    canonical.push_string(join_strings(arg_keys, "_"));
+                    canonical.push_string(self.joined_layout_argument_keys(arg_keys));
                 };
                 if info.template_def_id.is_valid() then {
                     canonical.push_string("_d");
@@ -1474,7 +1461,7 @@ given CompilerContext {
                 canonical.push_string(template_name);
                 if not arg_keys.is_empty() then {
                     canonical.push_byte('_');
-                    canonical.push_string(join_strings(arg_keys, "_"));
+                    canonical.push_string(self.joined_layout_argument_keys(arg_keys));
                 };
                 if info.template_def_id.is_valid() then {
                     canonical.push_string("_d");
@@ -1760,6 +1747,19 @@ given CompilerContext {
         return key;
     };
 
+    public joined_layout_argument_keys(self, keys: List[String]): String = {
+        let mutable out = StringBuilder.new();
+        out.push_string("n");
+        out.push_string(keys.count().to_string());
+        for key in keys then {
+            out.push_byte('_');
+            out.push_string(key.count().to_string());
+            out.push_byte('_');
+            out.push_string(key);
+        };
+        return out.to_string();
+    };
+
     private compute_layout_key(self, t: Type): String = {
         return when t in {
             .IntType() then "I",
@@ -1888,7 +1888,7 @@ given CompilerContext {
                 for a in args then {
                     arg_keys.push(self.get_layout_key(a));
                 };
-                let arg_key_suffix = join_strings(arg_keys, "_");
+                let arg_key_suffix = self.joined_layout_argument_keys(arg_keys);
                 let mutable out = StringBuilder.new();
                 // C mangling: the spelling comes from the DECLARATION. Names are
                 // legitimate here (output), but they must still come from identity.
@@ -1911,7 +1911,7 @@ given CompilerContext {
                 for a in args then {
                     arg_keys.push(self.get_layout_key(a));
                 };
-                let arg_key_suffix = join_strings(arg_keys, "_");
+                let arg_key_suffix = self.joined_layout_argument_keys(arg_keys);
                 let mutable out = StringBuilder.new();
                 // C mangling: the spelling comes from the DECLARATION.
                 out.push_string(def_id_spelling(template_def_id));
@@ -1933,7 +1933,7 @@ given CompilerContext {
                 for arg in args then {
                     arg_keys.push(self.get_layout_key(arg));
                 };
-                "TO_\(def_id_spelling(trait_def_id))_\(join_strings(arg_keys, "_"))\(suffix)"
+                "TO_\(def_id_spelling(trait_def_id))_\(self.joined_layout_argument_keys(arg_keys))\(suffix)"
             },
             .ModuleType(info) then "M_\(self.symbol_key_for_module_path(info.module_path))",
             .TypeVar(tv) then "TV_\(tv.id)",
@@ -1982,7 +1982,7 @@ given CompilerContext {
                         key.push_string(template_name);
                         if not arg_keys.is_empty() then {
                             key.push_byte('_');
-                            key.push_string(join_strings(arg_keys, "_"));
+                            key.push_string(self.joined_layout_argument_keys(arg_keys));
                         };
                         if template_def_id.is_valid() then {
                             key.push_string("_d");
@@ -2010,7 +2010,7 @@ given CompilerContext {
             let mutable key = StringBuilder.new();
             key.push_string(template_name);
             key.push_byte('_');
-            key.push_string(join_strings(arg_keys, "_"));
+            key.push_string(self.joined_layout_argument_keys(arg_keys));
             key.push_string("_d");
             key.push_string(template_def_id.id.to_string());
             return key.to_string();
@@ -2036,7 +2036,7 @@ given CompilerContext {
             key.push_string(template_name);
             if not arg_keys.is_empty() then {
                 key.push_byte('_');
-                key.push_string(join_strings(arg_keys, "_"));
+                key.push_string(self.joined_layout_argument_keys(arg_keys));
             };
             if template_def_id.is_valid() then {
                 key.push_string("_d");
@@ -2093,7 +2093,7 @@ given CompilerContext {
                 for a in args then {
                     arg_keys.push(self.get_layout_key(a));
                 };
-                parts.push(join_strings(arg_keys, "_"));
+                parts.push(self.joined_layout_argument_keys(arg_keys));
             };
         };
 
@@ -2140,27 +2140,6 @@ given CompilerContext {
         return body;
     };
 
-    public get_concrete_function_source(self, def_id: DefId): Option[ConcreteExprSource] = {
-        return self.concrete_function_sources.get(def_id.id);
-    };
-
-    public set_concrete_function_source(
-        self,
-        def_id: DefId,
-        source: ConcreteExprSource,
-    ): Void = {
-        self.concrete_function_sources.insert(def_id.id, source);
-    };
-
-    public take_concrete_function_source(self, def_id: DefId): Option[ConcreteExprSource] = {
-        let source = self.concrete_function_sources.get(def_id.id);
-        when source in {
-            .Some(_) then self.concrete_function_sources.remove(def_id.id),
-            .None() then {},
-        };
-        return source;
-    };
-
     public get_concrete_given_member_body(self, def_id: DefId): Option[TypedExpr] = {
         return self.concrete_given_member_bodies.get(def_id.id);
     };
@@ -2178,41 +2157,12 @@ given CompilerContext {
         return body;
     };
 
-    public get_concrete_given_member_source(
-        self,
-        def_id: DefId,
-    ): Option[ConcreteExprSource] = {
-        return self.concrete_given_member_sources.get(def_id.id);
-    };
-
-    public set_concrete_given_member_source(
-        self,
-        def_id: DefId,
-        source: ConcreteExprSource,
-    ): Void = {
-        self.concrete_given_member_sources.insert(def_id.id, source);
-    };
-
-    public take_concrete_given_member_source(
-        self,
-        def_id: DefId,
-    ): Option[ConcreteExprSource] = {
-        let source = self.concrete_given_member_sources.get(def_id.id);
-        when source in {
-            .Some(_) then self.concrete_given_member_sources.remove(def_id.id),
-            .None() then {},
-        };
-        return source;
-    };
-
     /// Drop and replace concrete body caches with empty dicts to free memory.
     /// Call after monomorphization — MIR lowering and codegen don't need these.
     public drop_concrete_bodies(self): Void = {
         self.concrete_global_initializers = Dict[UInt, TypedExpr].new();
         self.concrete_function_bodies = Dict[UInt, TypedExpr].new();
-        self.concrete_function_sources = Dict[UInt, ConcreteExprSource].new();
         self.concrete_given_member_bodies = Dict[UInt, TypedExpr].new();
-        self.concrete_given_member_sources = Dict[UInt, ConcreteExprSource].new();
     };
 
     /// Drop DefId metadata that is only needed before codegen.
