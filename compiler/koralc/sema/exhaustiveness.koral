@@ -43,7 +43,10 @@ private let render_list_shape(slots: Int, rest: Bool): String = {
 private type PatternSpace {
     Full(type_value: Type),
     Empty(),
-    EnumCases(type_name: String, cases: Dict[String, List[PatternSpace]]),
+    /// A constructor's remaining payload is a union of disjoint product cubes.
+    /// A single cube cannot represent `A x B \ P x Q` after constructor-pattern
+    /// projection: the result is itself several rectangles.
+    EnumCases(type_name: String, cases: Dict[String, List[List[PatternSpace]]]),
     BoolValues(has_true: Bool, has_false: Bool),
     IntRange(has_min: Bool, min_val: Int, has_max: Bool, max_val: Int),
     /// List space -- which lengths are still fully uncovered. A length counts
@@ -1394,7 +1397,7 @@ given ExhaustivenessChecker {
                             },
                             .None() then List[String].new(),
                         };
-                        let mutable cases = Dict[String, List[PatternSpace]].new();
+                        let mutable cases = Dict[String, List[List[PatternSpace]]].new();
                         for case_info in all_cases then {
                             let mutable fields = List[PatternSpace].new();
                             for param in case_info.params then {
@@ -1408,7 +1411,9 @@ given ExhaustivenessChecker {
                                     ),
                                 );
                             };
-                            cases.insert(case_info.name, fields);
+                            let mutable cubes = List[List[PatternSpace]].new();
+                            cubes.push(fields);
+                            cases.insert(case_info.name, cubes);
                         };
                         Option[PatternSpace].Some(
                             PatternSpace.EnumCases(def_id_spelling(tplDefId), cases),
@@ -1476,7 +1481,7 @@ given ExhaustivenessChecker {
         maybe_cases: Option[List[EnumCaseInfo]],
     ): PatternSpace = {
         let _ = self;
-        let mutable cases = Dict[String, List[PatternSpace]].new();
+        let mutable cases = Dict[String, List[List[PatternSpace]]].new();
         when maybe_cases in {
             .Some(all_cases) then {
                 for case_info in all_cases then {
@@ -1484,7 +1489,9 @@ given ExhaustivenessChecker {
                     for param in case_info.params then {
                         fields.push(PatternSpace.Full(param.param_type));
                     };
-                    cases.insert(case_info.name, fields);
+                    let mutable cubes = List[List[PatternSpace]].new();
+                    cubes.push(fields);
+                    cases.insert(case_info.name, cubes);
                 };
             },
             .None() then {},
@@ -1605,16 +1612,25 @@ given ExhaustivenessChecker {
                         if left_fields.count() != right_fields.count() then {
                             return false;
                         };
-                        for pair in left_fields.lazy().zip[
-                            PatternSpace,
-                            ListIterator[PatternSpace],
+                        for cube_pair in left_fields.lazy().zip[
                             List[PatternSpace],
+                            ListIterator[List[PatternSpace]],
+                            List[List[PatternSpace]],
                         ](right_fields) then {
-                            if not self.pattern_space_equals(
-                                (pair.first),
-                                (pair.second),
-                            ) then {
+                            if cube_pair.first.count() != cube_pair.second.count() then {
                                 return false;
+                            };
+                            for pair in cube_pair.first.lazy().zip[
+                                PatternSpace,
+                                ListIterator[PatternSpace],
+                                List[PatternSpace],
+                            ](cube_pair.second) then {
+                                if not self.pattern_space_equals(
+                                    pair.first,
+                                    pair.second,
+                                ) then {
+                                    return false;
+                                };
                             };
                         };
                     };
@@ -1962,49 +1978,33 @@ given ExhaustivenessChecker {
     ): Bool = {
         return when pattern in {
             .Wildcard() or .Variable(_) then true,
-            .BoolLiteral(_) then space is .BoolValues(_, _),
+            .BoolLiteral(_) then space is .BoolValues(_, _)
+                or space is .Full(.BoolType()),
             // A literal or comparison subtracts nothing (one contiguous range
             // cannot hold "everything except a hole"), so an unchanged space
             // says nothing about the pattern being covered already.
             .IntegerLiteral(_) then false,
             .NegativeIntegerLiteral(_) or .NullLiteral(_) or .ComparisonPattern(_, _) then false,
             .EnumCase(case_name, _, elements) then {
-                let case_fields = when space in {
+                let case_cubes = when space in {
                     .Full(_) then self.enum_case_map_for_type(subject_type).get(
                         case_name,
                     ),
-                    .EnumCases(_, cases) then cases.get(case_name),
-                    _ then Option[List[PatternSpace]].None(),
+                    .EnumCases(_, cases) then Option[
+                        List[List[PatternSpace]],
+                    ].Some(
+                        cases.get(case_name)
+                            or else List[List[PatternSpace]].new(),
+                    ),
+                    _ then Option[List[List[PatternSpace]]].None(),
                 } or else {
                     return false;
                 };
                 if self.pattern_elements_all_catchall(elements) then {
                     return true;
                 };
-                if case_fields.count() != elements.count() then {
-                    return false;
-                };
-                let mutable refutable_fields = 0;
-                for element in elements then {
-                    if not typed_pattern_is_irrefutable(element.pattern) then {
-                        refutable_fields += 1;
-                    };
-                };
-                if refutable_fields > 1 then {
-                    return false;
-                };
-                for pair in case_fields.lazy().zip[
-                    TypedPatternElement,
-                    ListIterator[TypedPatternElement],
-                    List[TypedPatternElement],
-                ](elements) then {
-                    let field_space = pair.first;
-                    let mutable field_type = self.pattern_space_type(field_space);
-                    if not self.can_precisely_subtract_pattern(
-                        field_space,
-                        pair.second.pattern,
-                        field_type,
-                    ) then {
+                for cube in case_cubes then {
+                    if self.pattern_cube_intersection(cube, elements) is .None() then {
                         return false;
                     };
                 };
@@ -2019,6 +2019,196 @@ given ExhaustivenessChecker {
         };
     };
 
+    /// The part of a field space that a pattern can cover exactly. `None`
+    /// means the current model cannot represent the intersection, in which
+    /// case callers retain the original space rather than over-claiming.
+    private pattern_space_intersection(
+        self,
+        space: PatternSpace,
+        pattern: TypedPattern,
+        subject_type: Type,
+    ): Option[PatternSpace] = {
+        return when pattern in {
+            .Wildcard() or .Variable(_) then Option[PatternSpace].Some(space),
+            .BoolLiteral(value) then when space in {
+                .BoolValues(has_true, has_false) then {
+                    let present = if value then has_true else has_false;
+                    if present then Option[PatternSpace].Some(
+                        PatternSpace.BoolValues(value, not value),
+                    ) else Option[PatternSpace].Some(PatternSpace.Empty())
+                },
+                .Full(t) then if t is .BoolType() then Option[PatternSpace].Some(
+                    PatternSpace.BoolValues(value, not value),
+                ) else Option[PatternSpace].None(),
+                _ then Option[PatternSpace].None(),
+            },
+            .EnumCase(case_name, _, elements) then {
+                let case_cubes = when space in {
+                    .Full(t) then when self.enum_case_map_for_type(t).get(case_name) in {
+                        .Some(cubes) then Option[List[List[PatternSpace]]].Some(
+                            cubes,
+                        ),
+                        .None() then when t in {
+                            .EnumType(_) or .GenericEnum(_, _) then Option[
+                                List[List[PatternSpace]],
+                            ].Some(List[List[PatternSpace]].new()),
+                            _ then Option[List[List[PatternSpace]]].None(),
+                        },
+                    },
+                    .EnumCases(_, cases) then Option[
+                        List[List[PatternSpace]],
+                    ].Some(
+                        cases.get(case_name)
+                            or else List[List[PatternSpace]].new(),
+                    ),
+                    _ then Option[List[List[PatternSpace]]].None(),
+                };
+                let cubes = case_cubes or else {
+                    return Option[PatternSpace].None();
+                };
+                let mutable matched_cubes = List[List[PatternSpace]].new();
+                for cube in cubes then {
+                    when self.pattern_cube_intersection(cube, elements) in {
+                        .Some(matched) then {
+                            if matched.count() == cube.count() then {
+                                matched_cubes.push(matched);
+                            };
+                        },
+                        .None() then return Option[PatternSpace].None(),
+                    };
+                };
+                if matched_cubes.is_empty() then {
+                    Option[PatternSpace].Some(PatternSpace.Empty())
+                } else {
+                    let mutable cases = Dict[
+                        String,
+                        List[List[PatternSpace]],
+                    ].new();
+                    cases.insert(case_name, matched_cubes);
+                    let type_name = when space in {
+                        .EnumCases(name, _) then name,
+                        _ then type_to_string(subject_type),
+                    };
+                    Option[PatternSpace].Some(
+                        PatternSpace.EnumCases(type_name, cases),
+                    )
+                }
+            },
+            .AndPattern(left, right) then {
+                if typed_pattern_is_irrefutable(left) then {
+                    self.pattern_space_intersection(space, right, subject_type)
+                } else if typed_pattern_is_irrefutable(right) then {
+                    self.pattern_space_intersection(space, left, subject_type)
+                } else {
+                    Option[PatternSpace].None()
+                }
+            },
+            .OrPattern(left, right) then {
+                let _ = left;
+                let _ = right;
+                if self.pattern_space_is_empty(
+                    self.subtract_pattern(space, pattern, subject_type),
+                ) then {
+                    Option[PatternSpace].Some(space)
+                } else {
+                    Option[PatternSpace].None()
+                }
+            },
+            _ then Option[PatternSpace].None(),
+        };
+    };
+
+    /// Intersect one constructor payload cube with one pattern payload.
+    /// `Some([])` means the pattern is disjoint from a non-empty cube;
+    /// for a zero-field cube it is the exact matched cube.
+    private pattern_cube_intersection(
+        self,
+        cube: List[PatternSpace],
+        elements: List[TypedPatternElement],
+    ): Option[List[PatternSpace]] = {
+        if cube.count() != elements.count() then {
+            return Option[List[PatternSpace]].Some(List[PatternSpace].new());
+        };
+        let mutable matched = List[PatternSpace].new();
+        for pair in cube.lazy().zip[
+            TypedPatternElement,
+            ListIterator[TypedPatternElement],
+            List[TypedPatternElement],
+        ](elements) then {
+            let intersection = self.pattern_space_intersection(
+                pair.first,
+                pair.second.pattern,
+                self.pattern_space_type(pair.first),
+            ) or else {
+                return Option[List[PatternSpace]].None();
+            };
+            if self.pattern_space_is_empty(intersection) then {
+                return Option[List[PatternSpace]].Some(
+                    List[PatternSpace].new(),
+                );
+            };
+            matched.push(intersection);
+        };
+        return Option[List[PatternSpace]].Some(matched);
+    };
+
+    private subtract_pattern_cube(
+        self,
+        cube: List[PatternSpace],
+        elements: List[TypedPatternElement],
+    ): Option[List[List[PatternSpace]]] = {
+        if cube.count() != elements.count() then {
+            return Option[List[List[PatternSpace]]].None();
+        };
+        if cube.count() == 1 then {
+            let remainder = self.subtract_pattern(
+                cube[0],
+                elements[0].pattern,
+                self.pattern_space_type(cube[0]),
+            );
+            let mutable result = List[List[PatternSpace]].new();
+            if not self.pattern_space_is_empty(remainder) then {
+                result.push([remainder]);
+            };
+            return Option[List[List[PatternSpace]]].Some(result);
+        };
+        let mutable result = List[List[PatternSpace]].new();
+        let mutable matched_prefix = List[PatternSpace].new();
+        for pair in cube.lazy().enumerate() then {
+            let index = pair.first;
+            let field_space = pair.second;
+            let field_type = self.pattern_space_type(field_space);
+            let field_pattern = elements[index].pattern;
+            let matched = self.pattern_space_intersection(
+                field_space,
+                field_pattern,
+                field_type,
+            ) or else {
+                return Option[List[List[PatternSpace]]].None();
+            };
+            let remainder = self.subtract_pattern(
+                field_space,
+                field_pattern,
+                field_type,
+            );
+            if not self.pattern_space_is_empty(remainder) then {
+                let mutable residual = matched_prefix.clone();
+                residual.push(remainder);
+                let mutable next = index + 1;
+                while next < cube.count() then {
+                    residual.push(cube[next]);
+                    next += 1;
+                };
+                result.push(residual);
+            };
+            if self.pattern_space_is_empty(matched) then {
+                return Option[List[List[PatternSpace]]].Some(result);
+            };
+            matched_prefix.push(matched);
+        };
+        return Option[List[List[PatternSpace]]].Some(result);
+    };
+
     private subtract_enum_case(
         self,
         space: PatternSpace,
@@ -2029,7 +2219,7 @@ given ExhaustivenessChecker {
         // A COPY of the case map: a managed `Dict` aliases on assignment, and
         // mutating the space's own map here would make the "unchanged means
         // covered" reading fire against a space that already moved.
-        let mutable cases = Dict[String, List[PatternSpace]].new();
+        let mutable cases = Dict[String, List[List[PatternSpace]]].new();
         when space in {
             .Full(_) then {
                 for entry in self.enum_case_map_for_type(subject_type).iterator() then {
@@ -2045,30 +2235,26 @@ given ExhaustivenessChecker {
                 return space;
             },
         };
-        let case_fields = cases.get(case_name) or else {
+        let case_cubes = cases.get(case_name) or else {
             return space;
         };
         let covers_entire_case = self.pattern_elements_all_catchall(elements);
         if covers_entire_case then {
             let _ = cases.remove(case_name);
         } else {
-            let mutable refutable_fields = 0;
-            for element in elements then {
-                if not typed_pattern_is_irrefutable(element.pattern) then {
-                    refutable_fields += 1;
+            let mutable remaining_cubes = List[List[PatternSpace]].new();
+            for cube in case_cubes then {
+                let pieces = self.subtract_pattern_cube(cube, elements) or else {
+                    return space;
+                };
+                for piece in pieces then {
+                    remaining_cubes.push(piece);
                 };
             };
-            // A product of independent field spaces can safely subtract
-            // projections that constrain ONE field. Once two fields are
-            // refutable, their correlation requires the finite witness path.
-            if refutable_fields > 1 then {
-                return space;
-            };
-            let new_fields = self.subtract_pattern_fields(case_fields, elements);
-            if self.pattern_space_list_any_empty(new_fields) then {
+            if remaining_cubes.is_empty() then {
                 let _ = cases.remove(case_name);
             } else {
-                cases.insert(case_name, new_fields);
+                cases.insert(case_name, remaining_cubes);
             };
         };
         if cases.is_empty() then {
@@ -2081,14 +2267,27 @@ given ExhaustivenessChecker {
         };
     };
 
-    private enum_case_map_for_type(self, t: Type): Dict[String, List[PatternSpace]] = {
-        let mutable cases = Dict[String, List[PatternSpace]].new();
+    private enum_case_map_for_type(
+        self,
+        t: Type,
+    ): Dict[String, List[List[PatternSpace]]] = {
+        let mutable cases = Dict[String, List[List[PatternSpace]]].new();
+        let mutable param_names = List[String].new();
+        let mutable type_args = List[Type].new();
         let maybe_cases = when t in {
             .EnumType(def_id) then self.context.get_enum_cases(def_id),
-            .GenericEnum(tplDefId, _) then when self.generic_templates.enum_by_def_id(
+            .GenericEnum(tplDefId, args) then when self.generic_templates.enum_by_def_id(
                 tplDefId,
             ) in {
-                .Some(tmpl) then self.context.get_enum_cases(tmpl.def_id),
+                .Some(tmpl) then {
+                    for param in tmpl.type_parameters then {
+                        param_names.push(param.name);
+                    };
+                    for arg in args then {
+                        type_args.push(arg);
+                    };
+                    self.context.get_enum_cases(tmpl.def_id)
+                },
                 .None() then Option[List[EnumCaseInfo]].None(),
             },
             _ then Option[List[EnumCaseInfo]].None(),
@@ -2098,36 +2297,24 @@ given ExhaustivenessChecker {
                 for case_info in all_cases then {
                     let mutable fields = List[PatternSpace].new();
                     for param in case_info.params then {
-                        fields.push(PatternSpace.Full(param.param_type));
+                        fields.push(
+                            PatternSpace.Full(
+                                self.substitute_type_args(
+                                    param.param_type,
+                                    param_names,
+                                    type_args,
+                                ),
+                            ),
+                        );
                     };
-                    cases.insert(case_info.name, fields);
+                    let mutable cubes = List[List[PatternSpace]].new();
+                    cubes.push(fields);
+                    cases.insert(case_info.name, cubes);
                 };
             },
             .None() then {},
         };
         return cases;
-    };
-
-    private subtract_pattern_fields(
-        self,
-        fields: List[PatternSpace],
-        elements: List[TypedPatternElement],
-    ): List[PatternSpace] = {
-        if fields.count() != elements.count() then {
-            return fields;
-        };
-        let mutable result = List[PatternSpace].new();
-        for pair in fields.lazy().zip[
-            TypedPatternElement,
-            ListIterator[TypedPatternElement],
-            List[TypedPatternElement],
-        ](elements) then {
-            let field_space = pair.first;
-            let element = pair.second;
-            let mutable field_type = self.pattern_space_type(field_space);
-            result.push(self.subtract_pattern(field_space, element.pattern, field_type));
-        };
-        return result;
     };
 
     private pattern_space_type(self, space: PatternSpace): Type = {
@@ -2151,15 +2338,6 @@ given ExhaustivenessChecker {
             };
         };
         return true;
-    };
-
-    private pattern_space_list_any_empty(self, spaces: List[PatternSpace]): Bool = {
-        for space in spaces then {
-            if self.pattern_space_is_empty(space) then {
-                return true;
-            };
-        };
-        return false;
     };
 
     private pattern_space_missing_cases(self, space: PatternSpace): List[String] = {
@@ -2188,8 +2366,13 @@ given ExhaustivenessChecker {
                 };
                 names.sort();
                 for case_name in names then {
-                    let fields = cases.get(case_name) or else List[PatternSpace].new();
-                    let rendered = self.render_missing_constructor(case_name, fields);
+                    let cubes = cases.get(case_name) or else List[
+                        List[PatternSpace],
+                    ].new();
+                    let rendered = self.render_missing_case_cubes(
+                        case_name,
+                        cubes,
+                    );
                     for value in rendered then {
                         out.push(value);
                     };
@@ -2309,6 +2492,31 @@ given ExhaustivenessChecker {
         return out;
     };
 
+    private render_missing_case_cubes(
+        self,
+        case_name: String,
+        cubes: List[List[PatternSpace]],
+    ): List[String] = {
+        if cubes.count() > 8 and not cubes.is_empty() then {
+            let width = cubes[0].count();
+            if width > 0 then {
+                let mutable compact = List[PatternSpace].new();
+                for _ in 0..<width then {
+                    compact.push(PatternSpace.Full(Type.Unknown()));
+                };
+                return self.render_missing_constructor(case_name, compact);
+            };
+        };
+        let mutable out = List[String].new();
+        for fields in cubes then {
+            let rendered = self.render_missing_constructor(case_name, fields);
+            for value in rendered then {
+                out.push(value);
+            };
+        };
+        return out;
+    };
+
     private pattern_space_missing_fragments(self, space: PatternSpace): List[String] = {
         return when space in {
             .Empty() then List[String].new(),
@@ -2339,8 +2547,13 @@ given ExhaustivenessChecker {
                 };
                 names.sort();
                 for case_name in names then {
-                    let fields = cases.get(case_name) or else List[PatternSpace].new();
-                    let rendered = self.render_missing_constructor(case_name, fields);
+                    let cubes = cases.get(case_name) or else List[
+                        List[PatternSpace],
+                    ].new();
+                    let rendered = self.render_missing_case_cubes(
+                        case_name,
+                        cubes,
+                    );
                     for value in rendered then {
                         out.push(value);
                     };
