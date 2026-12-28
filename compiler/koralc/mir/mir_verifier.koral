@@ -79,8 +79,117 @@ given MIRVerifier {
     private verify_global(self, global: MIRGlobal): Result[Void] = {
         return when global in {
             .TraitVTable(vtable) then self.verify_trait_vtable(vtable),
+            .ForeignFunction(identifier, params, return_type, _) then {
+                let _ = self.verify_global_symbol_type(identifier) or return;
+                let _ = self.verify_global_parameter_types(params) or return;
+                self.verify_concrete_type(
+                    return_type,
+                    "foreign function return type",
+                    identifier,
+                )
+            },
+            .ForeignGlobalVariable(identifier, _, decl_type, _) then self.verify_concrete_type(
+                decl_type,
+                "foreign global type",
+                identifier,
+            ),
+            .GlobalVariable(identifier, initializer_function, _, decl_type) then {
+                let _ = self.verify_concrete_type(
+                    decl_type,
+                    "global type",
+                    identifier,
+                ) or return;
+                self.verify_global_symbol_type(initializer_function)
+            },
+            .ForeignStruct(identifier, fields) or .StructDeclaration(identifier, fields) then {
+                for field in fields then {
+                    let _ = self.verify_concrete_type(
+                        field.field_type,
+                        "struct field type",
+                        identifier,
+                    ) or return;
+                };
+                Result[Void].Ok({})
+            },
+            .EnumDeclaration(identifier, cases) then {
+                for case_info in cases then {
+                    for field in case_info.fields then {
+                        let _ = self.verify_concrete_type(
+                            field.field_type,
+                            "enum field type",
+                            identifier,
+                        ) or return;
+                    };
+                };
+                Result[Void].Ok({})
+            },
+            .Function(identifier, params, return_type, _) then {
+                let _ = self.verify_global_symbol_type(identifier) or return;
+                let _ = self.verify_global_parameter_types(params) or return;
+                self.verify_concrete_type(
+                    return_type,
+                    "function return type",
+                    identifier,
+                )
+            },
+            .Given(target_type, trait_name, trait_type_args, methods, _) then {
+                let name = trait_name or else "";
+                if self.program.context.contains_generic_parameter(target_type) then {
+                    return Result[Void].Error(
+                        "MIR verification failed in given \(name): unresolved target type",
+                    );
+                };
+                for trait_arg in trait_type_args then {
+                    if self.program.context.contains_generic_parameter(trait_arg) then {
+                        return Result[Void].Error(
+                            "MIR verification failed in given \(name): unresolved trait argument",
+                        );
+                    };
+                };
+                for method in methods then {
+                    let _ = self.verify_global_symbol_type(method) or return;
+                };
+                Result[Void].Ok({})
+            },
             _ then Result[Void].Ok({}),
         };
+    };
+
+    private verify_global_symbol_type(self, symbol: Symbol): Result[Void] = {
+        if self.program.context.contains_generic_parameter(symbol.symbol_type) then {
+            return Result[Void].Error(
+                "MIR verification failed in \(self.program.context.symbol_name(symbol)): unresolved symbol type",
+            );
+        };
+        return Result[Void].Ok({});
+    };
+
+    private verify_global_parameter_types(
+        self,
+        params: List[MIRParameter],
+    ): Result[Void] = {
+        for param in params then {
+            if self.program.context.contains_generic_parameter(param.param_type) then {
+                return Result[Void].Error(
+                    "MIR verification failed: parameter '\(param.name)' has unresolved type",
+                );
+            };
+        };
+        return Result[Void].Ok({});
+    };
+
+    private verify_concrete_type(
+        self,
+        t: Type,
+        label: String,
+        symbol: Symbol,
+    ): Result[Void] = {
+        if self.program.context.contains_generic_parameter(t) then {
+            return Result[Void].Error(
+                "MIR verification failed in \(self.program.context.symbol_name(symbol)): \(label) is unresolved",
+            );
+        };
+        return Result[Void].Ok({});
     };
 
     private verify_trait_vtable(self, vtable: MIRTraitVTable): Result[Void] = {
@@ -182,6 +291,16 @@ given MIRVerifier {
         };
         if not block_ids.contains(function.entry_block.raw_value) then {
             return self.fail(function, "entry block is missing");
+        };
+        if self.program.context.contains_generic_parameter(
+            function.identifier.symbol_type,
+        ) or self.program.context.contains_generic_parameter(function.return_type) then {
+            return self.fail(function, "function signature has unresolved generic type");
+        };
+        for param in function.params then {
+            if self.program.context.contains_generic_parameter(param.param_type) then {
+                return self.fail(function, "function parameter has unresolved generic type");
+            };
         };
 
         let local_types = self.mir_local_type_map(function);

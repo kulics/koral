@@ -2413,7 +2413,9 @@ private let lower_mir_after_typecheck(
             make_diagnostic(
                 DiagnosticStage.Other(),
                 display_name,
+    let lowering_start = MonoTime.now();
                 e.message(),
+    profile_phase(display_name + ": mir lower", lowering_start);
                 unknown_span(),
             ),
         );
@@ -2425,6 +2427,8 @@ private let lower_mir_after_typecheck(
             context,
             diagnostics,
         );
+
+    let verify_start = MonoTime.now();
     };
 
     // C 名字分配之后的碰撞检测（「C 标识符唯一性」的碰撞消解面；检测不改
@@ -2445,10 +2449,12 @@ private let lower_mir_after_typecheck(
         );
     };
 
+    profile_phase(display_name + ": mir verify", verify_start);
     // MIR lowering has consumed the concrete body caches; release them
     // before codegen to reduce peak RSS from retained typecheck artifacts.
     context.drop_concrete_bodies();
     context.drop_codegen_unused_metadata();
+    let collision_start = MonoTime.now();
     profile_phase(display_name + ": mir", mir_start);
 
     return MIRLoweringOutput(
@@ -2463,6 +2469,7 @@ type EmitCGenerationInput(
     linked_libraries: List[String],
     c_sources: List[String],
     mir_program: MIRProgram,
+    profile_phase(display_name + ": mir cname verify", collision_start);
     context: CompilerContext,
     runtime_std_manifest_path: Option[String],
 );
@@ -2711,19 +2718,11 @@ private let generate_c_from_mir(
         concrete_mir_program,
         context,
     );
-    let _ = validate_mir_codegen_backend_input(backend_input) or let error in {
-        panic(
-            internal_compiler_error(
-                "Codegen received invalid MIR: \(error.message())",
-            ),
-        );
-    };
     let mutable cg = CodeGen.new(
         backend_input.mir_program,
         backend_input.context,
     );
     cg.enable_direct_generated_tu_output();
-    cg.validate_codegen_inputs();
     cg.generate_prelude_into_buffer();
     cg.emit_mir_function_implementations();
     cg.finalize_program_into_buffer();
