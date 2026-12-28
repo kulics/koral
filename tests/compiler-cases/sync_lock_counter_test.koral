@@ -1,18 +1,16 @@
 // EXPECT: lock_counter_ok
 
 // Cross-thread hammering of a safe `sendable mutable` counter
-// (concurrency-design.md §对象锁语义): every field access is individually
-// race-free (the read and the write each take the field's protocol), but
-// `hits = hits + 1` is TWO accesses -- concurrent increments lose updates BY
-// DESIGN. This test pins that the hammering terminates race-free and bounded;
-// the exact-count story lives in sync_atomic_cell_update_counter_test
-// (`AtomicCell.update_and_get` is the atomic read-modify-write).
+// (concurrency-design.md §对象锁语义): the complete read-modify-write stays
+// inside the same explicit lock. Eight workers must therefore finish with the
+// exact arithmetic sum, not merely a race-free bounded result. The test
+// repeats the 8 x 5000 workload five times to catch intermittent lost updates.
 
 using "std/async" { ... };
 
 type sendable mutable Counter(mutable hits: Int);
 
-let main(): Void = {
+let run_counter_round(): Int = {
     let c = Counter(0);
     let mutable threads = List[Thread[Void]].new();
     let mutable i = 0;
@@ -37,7 +35,15 @@ let main(): Void = {
         let _ = t.wait();
     };
     let hits = locked c as name in { name.hits };
-    assert(hits >= 1, "counter made progress");
-    assert(hits <= 40000, "no value past the naive sum");
+    assert(hits == 40000, "explicit lock preserves the exact increment count");
+    return hits;
+};
+
+let main(): Void = {
+    for _ in 0..<5 then {
+        if run_counter_round() != 40000 then {
+            return;
+        };
+    };
     println("lock_counter_ok");
 };

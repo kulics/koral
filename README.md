@@ -16,13 +16,13 @@ There is no garbage collector and no manual `free`. Nominal types are fixed at t
 - **One shape for control flow.** `if`, `when`, `while` and `for` are all expressions, and their branches read the same `... then ...` shape — `if` and `when` produce branch values, loops produce `Void`.
 - **The compiler audits generated code.** `when` must be exhaustive, a `for` pattern may not fail, the rest pattern `...` never binds, and evaluation order is fully specified. Partial output fails to compile instead of compiling and misbehaving.
 - **Mutability is declared where it lives.** Each field carries its own `mutable` marker (only a `type mutable` may declare `mutable` fields) and each binding declares `let` / `let mutable` (`mutable` parameters likewise); the type's own `type` / `type mutable` split still decides identity and ownership — `type` values are shallowly immutable and have no identity, `type mutable` values are shared objects whose `mutable` fields change in place. Layout is the compiler's business — there is no managed-reference syntax to invent.
-- **Concurrency safety is declared once, at the type.** The `sendable` family says what may cross threads; on a safe `sendable mutable` object the compiler synchronizes every field access (scalar fields read and write atomically, reference and multi-word fields under a short per-access lock; assignments never hold a lock), non-`sendable` state stays thread-confined and pays no lock cost, and cross-thread collection data crosses as a copy into an independent read-only frozen snapshot. Race freedom is a typing decision, not a review checklist.
+- **Concurrency safety is declared once, at the type.** The `sendable` family says what may cross threads. A safe `sendable mutable` object carries a reentrant object lock, and its mutable fields may only be accessed through `locked object as name in { ... }`; the compiler rejects direct access outside that binder. Non-`sendable` state stays thread-confined and cross-thread collection data crosses as a copy into an independent read-only frozen snapshot. Race freedom is a typing decision, not a review checklist.
 
 ## A taste of Koral
 
 ```koral
 type Point(x: Int, y: Int);
-type mutable Counter(mutable hits: Int);
+type sendable mutable Counter(mutable hits: Int);
 
 type Shape {
     Circle(r: Float64),
@@ -52,7 +52,9 @@ let double_port(config: Option[Int]): Option[Int] = {
 
 let main(): Void = {
     let c = Counter(0);
-    c.hits = c.hits + 1;
+    locked c as counter in {
+        counter.hits = counter.hits + 1;
+    };
 
     let shapes: List[Shape] = [.Circle(1.0), .Rectangle(2.0, 3.0)];
     let mutable total = 0.0;
@@ -76,7 +78,7 @@ let main(): Void = {
 ## Language highlights
 
 - Automatic memory management without a GC or manual `free`, driven by `type` / `type mutable`
-- Concurrency safety at the declaration site: `sendable` types with compiler-synchronized field access, thread-confined containers, and read-only frozen snapshots that copy data across threads
+- Concurrency safety at the declaration site: `sendable` types with compiler-enforced explicit lock scopes, thread-confined containers, and read-only frozen snapshots that copy data across threads
 - Expression-oriented control flow with exhaustive pattern matching
 - Algebraic data types, generics with trait constraints, monomorphized zero-cost abstraction
 - Trait objects for runtime polymorphism; `given` blocks for implementations
