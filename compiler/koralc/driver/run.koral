@@ -61,7 +61,11 @@ private type NativeCompileUnit(
     is_generated: Bool,
 );
 
-private type GeneratedCCompileSource(source: String, object_stem: String);
+private type GeneratedCCompileSource(
+    source: String,
+    object_stem: String,
+    module_key: Option[String],
+);
 
 private type GeneratedCPlan(
     prelude: String,
@@ -440,6 +444,7 @@ private let materialize_generated_c_sources(
     c_file: String,
     prelude: String,
     function_units: List[Pair[String, String]],
+    force_multi_tu: Bool,
 ): Result[List[GeneratedCCompileSource]] = {
     let source_path = c_file.to_path();
     let base = source_path.base_name();
@@ -451,7 +456,9 @@ private let materialize_generated_c_sources(
         generated_size += unit.second.count();
     };
     let mutable sources = List[GeneratedCCompileSource].new();
-    if generated_c_multi_tu_disabled() or generated_size < generated_c_multi_tu_threshold_bytes() then {
+    if generated_c_multi_tu_disabled() or (
+        not force_multi_tu and generated_size < generated_c_multi_tu_threshold_bytes()
+    ) then {
         let mutable module_bodies = Dict[String, StringBuilder].new();
         for unit in function_units then {
             let mutable body = module_bodies.get(unit.first) or else StringBuilder.new();
@@ -470,7 +477,9 @@ private let materialize_generated_c_sources(
             amalgamated.push_string(body.to_string());
         };
         write_text_file(source_path, content = amalgamated.to_string()) or return;
-        sources.push(GeneratedCCompileSource(c_file, stem));
+        sources.push(
+            GeneratedCCompileSource(c_file, stem, Option[String].None()),
+        );
         return Result[List[GeneratedCCompileSource]].Ok(sources);
     };
 
@@ -553,7 +562,13 @@ private let materialize_generated_c_sources(
         metadata_source,
         content = "#include \"\(metadata_header_name)\"\n\(shared.to_string())\(metadata.to_string())",
     ) or return;
-    sources.push(GeneratedCCompileSource(metadata_source.to_string(), metadata_stem));
+    sources.push(
+        GeneratedCCompileSource(
+            metadata_source.to_string(),
+            metadata_stem,
+            Option[String].None(),
+        ),
+    );
 
     let mutable module_keys = List[String].new();
     for pair in module_bodies then {
@@ -577,7 +592,11 @@ private let materialize_generated_c_sources(
             content = "#include \"\(module_header_name)\"\n\(shared.to_string())\(module_body.to_string())",
         ) or return;
         sources.push(
-            GeneratedCCompileSource(module_source.to_string(), module_file_stem),
+            GeneratedCCompileSource(
+                module_source.to_string(),
+                module_file_stem,
+                Option[String].Some(module_key),
+            ),
         );
         manifest.push_string(module_key);
         manifest.push_byte('\n');
@@ -2394,7 +2413,9 @@ private let lower_mir_after_typecheck(
 
     trace_phase(display_name + ": mir");
     let mir_start = MonoTime.now();
+    let lowering_start = MonoTime.now();
     let lowered_mir = lower_monomorphized_program_releasing_source(mono_program, context);
+    profile_phase(display_name + ": mir lower", lowering_start);
     let mir_program = lowered_mir.mir_program;
     if lowered_mir.diagnostics.has_errors() then {
         profile_phase(display_name + ": mir", mir_start);
@@ -2406,6 +2427,8 @@ private let lower_mir_after_typecheck(
             lowered_mir.diagnostics,
         );
     };
+
+    let verify_start = MonoTime.now();
     let verifier = MIRVerifier.new(mir_program);
     let mutable diagnostics = lowered_mir.diagnostics;
     let _ = verifier.verify() or let e in {
@@ -2413,9 +2436,7 @@ private let lower_mir_after_typecheck(
             make_diagnostic(
                 DiagnosticStage.Other(),
                 display_name,
-    let lowering_start = MonoTime.now();
                 e.message(),
-    profile_phase(display_name + ": mir lower", lowering_start);
                 unknown_span(),
             ),
         );
@@ -2427,13 +2448,13 @@ private let lower_mir_after_typecheck(
             context,
             diagnostics,
         );
-
-    let verify_start = MonoTime.now();
     };
+    profile_phase(display_name + ": mir verify", verify_start);
 
     // C 名字分配之后的碰撞检测（「C 标识符唯一性」的碰撞消解面；检测不改
     // 名）：两个不同拼写折叠进同一个 C 名字时报告。与 Swift
     // `CodeGen.checkCNameCollisions` 同一判定、同一消息。
+    let collision_start = MonoTime.now();
     let mutable collision_diagnostics = DiagnosticCollector.new();
     for diagnostic in c_name_collision_diagnostics(mir_program, context) then {
         collision_diagnostics.push(diagnostic);
@@ -2448,13 +2469,12 @@ private let lower_mir_after_typecheck(
             collision_diagnostics,
         );
     };
+    profile_phase(display_name + ": mir cname verify", collision_start);
 
-    profile_phase(display_name + ": mir verify", verify_start);
     // MIR lowering has consumed the concrete body caches; release them
     // before codegen to reduce peak RSS from retained typecheck artifacts.
     context.drop_concrete_bodies();
     context.drop_codegen_unused_metadata();
-    let collision_start = MonoTime.now();
     profile_phase(display_name + ": mir", mir_start);
 
     return MIRLoweringOutput(
@@ -2469,9 +2489,10 @@ type EmitCGenerationInput(
     linked_libraries: List[String],
     c_sources: List[String],
     mir_program: MIRProgram,
-    profile_phase(display_name + ": mir cname verify", collision_start);
     context: CompilerContext,
     runtime_std_manifest_path: Option[String],
+    incremental_kmi: Option[KmiIncrementalPlan],
+    kmi_instantiation_records: List[String],
 );
 
 type PreparedEmitTypecheck(
@@ -2589,6 +2610,7 @@ private let restore_kmi_emit_output(
                 GeneratedCCompileSource(
                     file.path.to_string(),
                     file.name.substring(.Until(file.name.count() - 2)),
+                    file.module_key,
                 ),
             );
         };
@@ -2614,10 +2636,87 @@ private let restore_kmi_emit_output(
     );
 };
 
+private type SavedKmiRootArtifact(name: String, content: String);
+
+private let restore_incremental_kmi_output(
+    plan: KmiIncrementalPlan,
+    destination: Path,
+    generated_sources: List[GeneratedCCompileSource],
+): Result[List[GeneratedCCompileSource]] = {
+    let mutable saved = List[SavedKmiRootArtifact].new();
+    for generated in generated_sources then {
+        if generated.module_key == Option[String].Some(plan.root_module_key) then {
+            let source_path = generated.source.to_path();
+            saved.push(
+                SavedKmiRootArtifact(
+                    source_path.base_name(),
+                    read_text_file(source_path) or return,
+                ),
+            );
+            let header_path = source_path.with_ext_name(".h");
+            if path_exists(header_path) then {
+                saved.push(
+                    SavedKmiRootArtifact(
+                        header_path.base_name(),
+                        read_text_file(header_path) or return,
+                    ),
+                );
+            };
+        };
+    };
+    if saved.is_empty() then {
+        return Result[List[GeneratedCCompileSource]].Error(
+            "KMI incremental output has no root module artifact",
+        );
+    };
+    let restored = restore_kmi_cache(plan.baseline_entry, destination) or return;
+    for artifact in saved then {
+        write_text_file(
+            destination.join(artifact.name),
+            content = artifact.content,
+        ) or return;
+    };
+    let mutable merged = List[GeneratedCCompileSource].new();
+    for file in restored then {
+        if file.name.ends_with(".c") then {
+            merged.push(
+                GeneratedCCompileSource(
+                    file.path.to_string(),
+                    file.name.substring(.Until(file.name.count() - 2)),
+                    file.module_key,
+                ),
+            );
+        };
+    };
+    merged.sort_by((source) => source.source);
+    if merged.is_empty() then {
+        return Result[List[GeneratedCCompileSource]].Error(
+            "KMI baseline has no generated C artifacts",
+        );
+    };
+    if phase_timing_enabled() then {
+        eprintln(
+            "[kmi] incremental hit \(plan.baseline_entry.key) cached_modules=\(plan.cached_module_paths.count()) root=\(plan.root_module_key)",
+        );
+    };
+    return Result[List[GeneratedCCompileSource]].Ok(merged);
+};
+
+private let kmi_request_keys(
+    requests: Set[InstantiationRequest],
+): Set[String] = {
+    let mutable keys = Set[String].new();
+    for request in requests then {
+        keys.insert(request.deduplication_key().to_string());
+    };
+    return keys;
+};
+
 private let prepare_emit_c_typecheck(
     options: InvocationOptions,
     phase_prefix: String,
     prepared: PreparedCompilation,
+    incremental_kmi: Option[KmiIncrementalPlan],
 ): Option[PreparedEmitTypecheck] = {
     let output_path = build_c_output_path(
         prepared.artifact_base_name,
@@ -2630,7 +2729,14 @@ private let prepare_emit_c_typecheck(
     let runtime_std_manifest_path = prepared.runtime_std_manifest_path;
     trace_phase(phase_prefix + ": type check");
     let phase_start = MonoTime.now();
-    let result = type_check_resolved_graph(prepared.graph, display_name);
+    let result = when incremental_kmi in {
+        .Some(plan) then type_check_resolved_graph_incremental(
+            prepared.graph,
+            display_name,
+            plan.cached_module_paths,
+        ),
+        .None() then type_check_resolved_graph(prepared.graph, display_name),
+    };
     profile_phase(phase_prefix + ": type check", phase_start);
 
     return Option[PreparedEmitTypecheck].Some(
@@ -2649,11 +2755,13 @@ private let prepare_emit_c_generation_input(
     options: InvocationOptions,
     phase_prefix: String,
     prepared: PreparedCompilation,
+    incremental_kmi: Option[KmiIncrementalPlan],
 ): Option[EmitCGenerationInput] = {
     let checked = prepare_emit_c_typecheck(
         options,
         phase_prefix,
         prepared,
+        incremental_kmi,
     ) or else {
         return Option[EmitCGenerationInput].None();
     };
@@ -2664,10 +2772,58 @@ private let prepare_emit_c_generation_input(
     let runtime_std_manifest_path = checked.runtime_std_manifest_path;
     let display_name = checked.display_name;
     let mutable result = checked.result;
+    let mutable active_incremental = incremental_kmi;
 
     if result.diagnostics.has_errors() then {
         print_user_focused_diagnostic_records(result.diagnostics, display_name);
         return Option[EmitCGenerationInput].None();
+    };
+
+    when active_incremental in {
+        .Some(plan) then {
+            if not kmi_plan_supports_request_keys(
+                plan,
+                kmi_request_keys(result.instantiation_requests),
+            ) then {
+                if phase_timing_enabled() then {
+                    eprintln(
+                        "[kmi] incremental fallback \(plan.baseline_entry.key): new generic specialization",
+                    );
+                };
+                trace_phase(phase_prefix + ": full type check");
+                let full_start = MonoTime.now();
+                result = type_check_resolved_graph(prepared.graph, display_name);
+                profile_phase(phase_prefix + ": full type check", full_start);
+                active_incremental = Option[KmiIncrementalPlan].None();
+                if result.diagnostics.has_errors() then {
+                    print_user_focused_diagnostic_records(
+                        result.diagnostics,
+                        display_name,
+                    );
+                    return Option[EmitCGenerationInput].None();
+                };
+            };
+        },
+        .None() then {},
+    };
+
+    let mutable kmi_instantiation_records = List[String].new();
+    when active_incremental in {
+        .Some(plan) then for key in plan.supported_instantiation_keys then {
+            kmi_instantiation_records.push(key);
+        },
+        .None() then {},
+    };
+    for request in result.instantiation_requests then {
+        kmi_instantiation_records.push(
+            request.deduplication_key().to_string(),
+        );
+    };
+    when active_incremental in {
+        .Some(plan) then result.context.restore_cname_records(
+            plan.baseline_cname_records,
+        ),
+        .None() then {},
     };
 
     let mutable typed_program = if result.typed_program is .Some(program) then program
@@ -2685,10 +2841,62 @@ private let prepare_emit_c_generation_input(
         return Option[EmitCGenerationInput].None();
     };
 
-    let lowered = lower_mir_after_typecheck(result, typed_program, phase_prefix);
+    let mutable lowered = lower_mir_after_typecheck(
+        result,
+        typed_program,
+        phase_prefix,
+    );
+    when active_incremental in {
+        .Some(plan) then {
+            let specializations_supported = kmi_plan_supports_request_keys(
+                plan,
+                lowered.context.generic_instantiation_key_set(),
+            );
+            if not specializations_supported or lowered.diagnostics.has_errors() then {
+                if phase_timing_enabled() then {
+                    if not specializations_supported then {
+                        eprintln(
+                            "[kmi] incremental fallback \(plan.baseline_entry.key): new monomorphized specialization",
+                        );
+                    } else {
+                        eprintln(
+                            "[kmi] incremental fallback \(plan.baseline_entry.key): MIR validation failed",
+                        );
+                    };
+                };
+                result = type_check_resolved_graph(prepared.graph, display_name);
+                if result.diagnostics.has_errors() then {
+                    print_user_focused_diagnostic_records(
+                        result.diagnostics,
+                        display_name,
+                    );
+                    return Option[EmitCGenerationInput].None();
+                };
+                typed_program = if result.typed_program is .Some(program) then program
+                else {
+                    eprintln(
+                        "\(phase_prefix): typed program unavailable during KMI full fallback",
+                    );
+                    return Option[EmitCGenerationInput].None();
+                };
+                lowered = lower_mir_after_typecheck(
+                    result,
+                    typed_program,
+                    phase_prefix,
+                );
+                active_incremental = Option[KmiIncrementalPlan].None();
+            };
+        },
+        .None() then {},
+    };
     if lowered.diagnostics.has_errors() then {
         print_user_focused_diagnostic_records(lowered.diagnostics, display_name);
         return Option[EmitCGenerationInput].None();
+    };
+    for key in lowered.context.generic_instantiation_key_set() then {
+        if not kmi_instantiation_records.contains(key) then {
+            kmi_instantiation_records.push(key);
+        };
     };
     let mir_program = lowered.mir_program or else {
         eprintln(
@@ -2704,6 +2912,8 @@ private let prepare_emit_c_generation_input(
             mir_program,
             lowered.context,
             runtime_std_manifest_path,
+            active_incremental,
+            kmi_instantiation_records,
         ),
     );
 };
@@ -2745,11 +2955,27 @@ private let emit_c(
         return Option[EmitCOutput].None();
     };
     let kmi_entry = make_kmi_entry(options, prepared);
+    let mutable incremental_kmi = Option[KmiIncrementalPlan].None();
     when kmi_entry in {
         .Some(entry) then {
             when restore_kmi_emit_output(entry, options, prepared) in {
                 .Some(output) then return Option[EmitCOutput].Some(output),
                 .None() then {},
+            };
+            when make_kmi_incremental_plan(entry) in {
+                .Ok(plan) then {
+                    incremental_kmi = Option[KmiIncrementalPlan].Some(plan);
+                    if phase_timing_enabled() then {
+                        eprintln(
+                            "[kmi] incremental candidate \(entry.key) root=\(plan.root_module_key)",
+                        );
+                    };
+                },
+                .Error(error) then if phase_timing_enabled() then {
+                    eprintln(
+                        "[kmi] incremental unavailable \(entry.key): \(error.message())",
+                    );
+                },
             };
         },
         .None() then {},
@@ -2759,6 +2985,7 @@ private let emit_c(
         options,
         phase_prefix,
         prepared,
+        incremental_kmi,
     ) or else {
         return Option[EmitCOutput].None();
     };
@@ -2776,6 +3003,7 @@ private let emit_c(
         generation_input.output_path.to_string(),
         generated.prelude,
         generated.function_units,
+        kmi_entry is .Some(_),
     ) or let e in {
         eprintln(
             "failed to materialize generated C translation units: \(e.message())",
@@ -2783,18 +3011,62 @@ private let emit_c(
         return Option[EmitCOutput].None();
     };
 
-    let exports_path = generation_input.output_path.dir_name().join("koral_exports.h");
-    write_text_file(exports_path, content = generated.exports_header) or let e in {
-        eprintln(
-            "failed to write exports header: \(exports_path.to_string()): \(e.message())",
-        );
-        return Option[EmitCOutput].None();
+    let mutable merged_sources = generated_sources;
+    when generation_input.incremental_kmi in {
+        .Some(plan) then {
+            merged_sources = restore_incremental_kmi_output(
+                plan,
+                generation_input.output_path.dir_name(),
+                merged_sources,
+            ) or let e in {
+                eprintln(
+                    "failed to restore incremental KMI output: \(e.message())",
+                );
+                return Option[EmitCOutput].None();
+            };
+        },
+        .None() then {
+            let exports_path = generation_input.output_path.dir_name().join(
+                "koral_exports.h",
+            );
+            write_text_file(
+                exports_path,
+                content = generated.exports_header,
+            ) or let e in {
+                eprintln(
+                    "failed to write exports header: \(exports_path.to_string()): \(e.message())",
+                );
+                return Option[EmitCOutput].None();
+            };
+        },
+    };
+
+    when kmi_entry in {
+        .Some(entry) then {
+            for record in generation_input.kmi_instantiation_records then {
+                if not entry.instantiation_records.contains(record) then {
+                    entry.instantiation_records.push(record);
+                };
+            };
+            for cname in generation_input.context.cname_records() then {
+                let mutable exists = false;
+                for existing in entry.cname_records then {
+                    if existing.first == cname.first then {
+                        exists = true;
+                    };
+                };
+                if not exists then {
+                    entry.cname_records.push(cname);
+                };
+            };
+        },
+        .None() then {},
     };
 
     return Option[EmitCOutput].Some(
         EmitCOutput(
             generation_input.output_path,
-            generated_sources,
+            merged_sources,
             generation_input.c_sources,
             generation_input.linked_libraries,
             generation_input.runtime_std_manifest_path,
@@ -2810,24 +3082,35 @@ private let run_emit_c(options: InvocationOptions): Int = {
     };
 };
 
-private let append_kmi_artifact_path(
-    paths: List[Path],
+private let append_kmi_artifact_input(
+    artifacts: List[KmiArtifactInput],
     seen: Set[String],
     path: Path,
+    module_key: Option[String],
 ): Void = {
     if path_exists(path) and not seen.contains(path.to_string()) then {
-        paths.push(path);
+        artifacts.push(KmiArtifactInput(path, module_key));
         seen.insert(path.to_string());
     };
 };
 
-private let kmi_artifact_paths(output: EmitCOutput): List[Path] = {
-    let mutable paths = List[Path].new();
+private let kmi_artifact_inputs(output: EmitCOutput): List[KmiArtifactInput] = {
+    let mutable artifacts = List[KmiArtifactInput].new();
     let mutable seen = Set[String].new();
     for generated in output.generated_sources then {
         let source = generated.source.to_path();
-        append_kmi_artifact_path(paths, seen, source);
-        append_kmi_artifact_path(paths, seen, source.with_ext_name(".h"));
+        append_kmi_artifact_input(
+            artifacts,
+            seen,
+            source,
+            generated.module_key,
+        );
+        append_kmi_artifact_input(
+            artifacts,
+            seen,
+            source.with_ext_name(".h"),
+            generated.module_key,
+        );
     };
     let out_dir = output.output_path.dir_name();
     if output.generated_sources.count() > 1 then {
@@ -2835,11 +3118,26 @@ private let kmi_artifact_paths(output: EmitCOutput): List[Path] = {
         let c_ext = output.output_path.ext_name();
         let stem = if c_ext.is_empty() then c_base
             else c_base.substring(.Until(c_base.count() - c_ext.count()));
-        append_kmi_artifact_path(paths, seen, out_dir.join("\(stem)_common.h"));
-        append_kmi_artifact_path(paths, seen, out_dir.join("\(stem)_modules.txt"));
+        append_kmi_artifact_input(
+            artifacts,
+            seen,
+            out_dir.join("\(stem)_common.h"),
+            Option[String].None(),
+        );
+        append_kmi_artifact_input(
+            artifacts,
+            seen,
+            out_dir.join("\(stem)_modules.txt"),
+            Option[String].None(),
+        );
     };
-    append_kmi_artifact_path(paths, seen, out_dir.join("koral_exports.h"));
-    return paths;
+    append_kmi_artifact_input(
+        artifacts,
+        seen,
+        out_dir.join("koral_exports.h"),
+        Option[String].None(),
+    );
+    return artifacts;
 };
 
 private let run_build(options: InvocationOptions): Int = {
@@ -2853,7 +3151,7 @@ private let run_build(options: InvocationOptions): Int = {
     let staged_kmi = when output.kmi_entry_to_publish in {
         .Some(entry) then when stage_kmi_cache(
             entry,
-            kmi_artifact_paths(output),
+            kmi_artifact_inputs(output),
         ) in {
             .Ok(staged) then Option[KmiStagedPublication].Some(staged),
             .Error(error) then {

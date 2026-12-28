@@ -137,6 +137,7 @@ private let run_type_resolver_pass(input: TypeResolverInput): TypeResolverOutput
 private let run_body_checker_pass(
     input: BodyCheckerInput,
     retain_checked_template_bodies: Bool,
+    cached_module_paths: Set[String],
 ): BodyCheckerOutput = {
     let mutable checker = TypeChecker.new(
         input.type_resolver_output.collector_output.global_scope,
@@ -164,9 +165,10 @@ private let run_body_checker_pass(
     };
 
     let typed = Option[TypedProgram].Some(
-        checker.check_loaded_nodes(
+        checker.check_loaded_nodes_incremental(
             input.type_resolver_output.resolver_output.loaded_nodes_with_path,
             retain_checked_template_bodies,
+            cached_module_paths,
         ),
     );
     let global_scope = input.type_resolver_output.collector_output.global_scope;
@@ -487,6 +489,7 @@ private let type_check_resolver_output(
     resolver_output: ModuleResolverOutput,
     user_file_path: String,
     retain_checked_template_bodies: Bool,
+    cached_module_paths: Set[String],
 ): BodyCheckerOutput = {
     let name_input = NameCollectorInput(resolver_output, user_file_path);
     let name_pass = run_name_collector_pass(name_input);
@@ -530,7 +533,11 @@ private let type_check_resolver_output(
     let type_output = run_type_resolver_pass(type_input);
 
     let body_input = BodyCheckerInput(type_output, user_file_path);
-    let output = run_body_checker_pass(body_input, retain_checked_template_bodies);
+    let output = run_body_checker_pass(
+        body_input,
+        retain_checked_template_bodies,
+        cached_module_paths,
+    );
 
     // The body checker returns its own collector; the name pass's diagnostics
     // would otherwise be dropped whenever the name pass succeeded -- which is
@@ -649,6 +656,20 @@ public let type_check_resolved_graph(
         build_module_resolver_output(resolved_graph),
         user_file_path,
         true,
+        Set[String].new(),
+    );
+};
+
+public let type_check_resolved_graph_incremental(
+    resolved_graph: ResolvedModuleGraph,
+    user_file_path: String,
+    cached_module_paths: Set[String],
+): BodyCheckerOutput = {
+    return type_check_resolver_output(
+        build_module_resolver_output(resolved_graph),
+        user_file_path,
+        true,
+        cached_module_paths,
     );
 };
 
@@ -660,6 +681,7 @@ public let check_resolved_graph(
         build_module_resolver_output(resolved_graph),
         user_file_path,
         false,
+        Set[String].new(),
     );
 };
 
@@ -696,5 +718,6 @@ public let type_check_entry_file(user_file_path: String, no_std: Bool): BodyChec
         build_module_resolver_output(resolved_graph),
         user_file_path,
         true,
+        Set[String].new(),
     );
 };

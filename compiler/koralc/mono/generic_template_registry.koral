@@ -257,6 +257,7 @@ public type mutable GenericTemplateRegistry(
     // Functions indexed by DECLARATION. `function_templates` is keyed by
     // spelling (bare and qualified), so identity must not depend on scanning it.
     protected mutable function_templates_by_def_id: Dict[UInt, GenericFunctionTemplate],
+    protected mutable cached_function_body_def_ids: Set[UInt],
     // Generic type aliases indexed by DECLARATION: `type OrdList[T: Ord] = List[T]`.
     // An alias owns no nominal type, so it is never looked up to produce one --
     // only to expand its target with bindings.
@@ -407,6 +408,22 @@ public let select_extension_template_for_method(
 };
 
 given GenericTemplateRegistry {
+    public set_cached_function_body(
+        self,
+        def_id: DefId,
+        cached: Bool,
+    ): Void = {
+        if cached then {
+            self.cached_function_body_def_ids.insert(def_id.id);
+        } else {
+            let _ = self.cached_function_body_def_ids.remove(def_id.id);
+        };
+    };
+
+    public has_cached_function_body(self, def_id: DefId): Bool = {
+        return self.cached_function_body_def_ids.contains(def_id.id);
+    };
+
     private select_extension_method(
         self,
         context: CompilerContext,
@@ -489,6 +506,7 @@ given GenericTemplateRegistry {
             Dict[UInt, GenericEnumTemplate].new(),
             Dict[String, GenericFunctionTemplate].new(),
             Dict[UInt, GenericFunctionTemplate].new(),
+            Set[UInt].new(),
             Dict[UInt, GenericAliasTemplate].new(),
             Dict[MethodOwner, List[GenericExtensionMethodTemplate]].new(),
             Dict[MethodOwner, List[IntrinsicExtensionEntry]].new(),

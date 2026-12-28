@@ -95,12 +95,19 @@ public let instantiate_function(
     // Speculative instantiations routinely violate them (e.g. `Random.next[T
     // Randomizable]`, or `Iterator.sum` needing `T: Add[T] and Zero`); those must
     // not be emitted. Mirrors Swift's `enforceGenericConstraints`.
-    if skip_instantiation_with_unsatisfied_constraints(mono, template, args) then {
+    let has_cached_external_body = mono.storage.generic_templates.has_cached_function_body(
+        template.def_id,
+    );
+    if not has_cached_external_body
+        and skip_instantiation_with_unsatisfied_constraints(mono, template, args) then {
         return InstantiatedFunction("", Type.Unknown());
     };
 
     // b. Generate the mangled name.
     let mangled_name = make_layout_name(mono, template.name, args, template.def_id);
+    mono.storage.context.record_generic_instantiation_key(
+        InstantiationKey.Function(template.def_id, args).to_string(),
+    );
 
     // c. Check instantiated_functions cache.
     when mono.storage.instantiated_functions.get(mangled_name) in {

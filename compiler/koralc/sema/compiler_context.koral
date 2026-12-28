@@ -50,6 +50,7 @@ public type mutable CompilerContext(
     // intrinsic 的派发按名（check_intrinsic_call_ref 的既有形状），标记登记同
     // 键一份——派发只对 std 声明生效，名字即那个声明的裁决。
     protected mutable unsafe_intrinsic_names: Set[String],
+    protected mutable generic_instantiation_keys: Set[String],
 );
 
 given CompilerContext {
@@ -68,6 +69,7 @@ given CompilerContext {
             Dict[UInt, Set[UInt]].new(),
             Set[UInt].new(),
             Set[UInt].new(),
+            Set[String].new(),
             Set[String].new(),
         );
     };
@@ -103,7 +105,32 @@ given CompilerContext {
             Set[UInt].new(),
             Set[UInt].new(),
             Set[String].new(),
+            Set[String].new(),
         );
+    };
+
+    public record_generic_instantiation_key(self, key: String): Void = {
+        self.generic_instantiation_keys.insert(key);
+    };
+
+    public generic_instantiation_key_set(self): Set[String] =
+        self.generic_instantiation_keys;
+
+    public cname_records(self): List[Pair[UInt, String]] = {
+        let mutable records = List[Pair[UInt, String]].new();
+        for entry in self.def_id_map.cname_map.iterator() then {
+            records.push(Pair[UInt, String](entry.first, entry.second));
+        };
+        return records;
+    };
+
+    public restore_cname_records(
+        self,
+        records: List[Pair[UInt, String]],
+    ): Void = {
+        for record in records then {
+            self.def_id_map.cname_map.insert(record.first, record.second);
+        };
     };
 
     /// `unsafe` 标记登记（docs/design/unsafe-design.md §B）。

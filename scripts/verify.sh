@@ -1047,6 +1047,30 @@ do
 done
 echo "samples OK"
 
+say "open enum exhaustiveness pins"
+OPEN_ENUM_WORK="$WORK/open-enum"
+mkdir -p "$OPEN_ENUM_WORK"
+if "$PIN_KORALC" check tests/fixed-pins/open_enum_requires_wildcard_error.koral \
+  > "$OPEN_ENUM_WORK/closed.out" 2> "$OPEN_ENUM_WORK/closed.err"; then
+  echo "open enum pin failed: closed case set must still require '_'" >&2
+  exit 1
+fi
+grep -q "Match on type 'OpenColor' requires a wildcard or variable binding pattern" \
+  "$OPEN_ENUM_WORK/closed.err"
+if "$PIN_KORALC" check tests/fixed-pins/open_generic_enum_requires_wildcard_error.koral \
+  > "$OPEN_ENUM_WORK/generic.out" 2> "$OPEN_ENUM_WORK/generic.err"; then
+  echo "open enum pin failed: generic open enum must still require '_'" >&2
+  exit 1
+fi
+grep -q "Match on type 'OpenBox' requires a wildcard or variable binding pattern" \
+  "$OPEN_ENUM_WORK/generic.err"
+"$PIN_KORALC" build tests/fixed-pins/open_enum_wildcard_ok.koral \
+  -o "$OPEN_ENUM_WORK/ok" \
+  > "$OPEN_ENUM_WORK/ok.out" 2> "$OPEN_ENUM_WORK/ok.err"
+test "$("$OPEN_ENUM_WORK/ok/open_enum_wildcard_ok$EXE")" = \
+  "open_enum_wildcard_ok"
+echo "open enum exhaustiveness pins OK"
+
 say "kmi graph cache pins"
 KMI_WORK="$WORK/kmi"
 KMI_CACHE="$KMI_WORK/cache"
@@ -1060,18 +1084,33 @@ KORAL_CACHE_DIR="$KMI_CACHE" KORAL_PROFILE_PHASES=1 \
   "$PIN_KORALC" build "$KMI_WORK/main.koral" -o "$KMI_WORK/cold" \
   > "$KMI_WORK/cold.out" 2> "$KMI_WORK/cold.err"
 grep -q '\[kmi\].*published' "$KMI_WORK/cold.err"
-KMI_MANIFEST="$(find "$KMI_CACHE/kmi/v2" -name '*.kmi' -type f -print -quit)"
+KMI_ROOT_INDEX="$(find "$KMI_CACHE/kmi/v3/roots" -name '*.root' -type f -print -quit)"
+test -s "$KMI_ROOT_INDEX"
+KMI_KEY="$(sed -n 's/^key=//p' "$KMI_ROOT_INDEX")"
+KMI_MANIFEST="$KMI_CACHE/kmi/v3/$KMI_KEY.kmi"
 test -s "$KMI_MANIFEST"
 KMI_FILE_COUNT="$(sed -n 's/^files=//p' "$KMI_MANIFEST")"
 KMI_FILE_RECORDS="$(grep -c '^file=' "$KMI_MANIFEST")"
 test "$KMI_FILE_COUNT" = "$KMI_FILE_RECORDS"
+KMI_MODULE_ARTIFACT_COUNT="$(sed -n 's/^module-artifacts=//p' "$KMI_MANIFEST")"
+KMI_MODULE_ARTIFACT_RECORDS="$(grep -c '^module-artifact=' "$KMI_MANIFEST")"
+test "$KMI_MODULE_ARTIFACT_COUNT" = "$KMI_MODULE_ARTIFACT_RECORDS"
 KORAL_CACHE_DIR="$KMI_CACHE" KORAL_PROFILE_PHASES=1 \
   "$PIN_KORALC" build "$KMI_WORK/main.koral" -o "$KMI_WORK/warm" \
   > "$KMI_WORK/warm.out" 2> "$KMI_WORK/warm.err"
 grep -q '\[kmi\].*hit' "$KMI_WORK/warm.err"
 test "$("$KMI_WORK/warm/main$EXE")" = "kmi-cache"
 
-sed -i.bak 's/^schema=2$/schema=999/' "$KMI_MANIFEST"
+sed -i.bak 's/kmi-cache/kmi-cache-two/' "$KMI_WORK/main.koral"
+KORAL_CACHE_DIR="$KMI_CACHE" KORAL_PROFILE_PHASES=1 \
+  "$PIN_KORALC" build "$KMI_WORK/main.koral" -o "$KMI_WORK/incremental" \
+  > "$KMI_WORK/incremental.out" 2> "$KMI_WORK/incremental.err"
+grep -q '\[kmi\].*incremental hit' "$KMI_WORK/incremental.err"
+test "$("$KMI_WORK/incremental/main$EXE")" = "kmi-cache-two"
+
+KMI_KEY="$(sed -n 's/^key=//p' "$KMI_ROOT_INDEX")"
+KMI_MANIFEST="$KMI_CACHE/kmi/v3/$KMI_KEY.kmi"
+sed -i.bak 's/^schema=3$/schema=999/' "$KMI_MANIFEST"
 KORAL_CACHE_DIR="$KMI_CACHE" KORAL_PROFILE_PHASES=1 \
   "$PIN_KORALC" build "$KMI_WORK/main.koral" -o "$KMI_WORK/corrupt-rebuild" \
   > "$KMI_WORK/corrupt.out" 2> "$KMI_WORK/corrupt.err"
@@ -1092,7 +1131,8 @@ EOF
 KORAL_CACHE_DIR="$KMI_CACHE" KORAL_PROFILE_PHASES=1 \
   "$PIN_KORALC" build "$KMI_WORK/main.koral" -o "$KMI_WORK/generic-change" \
   > "$KMI_WORK/generic-change.out" 2> "$KMI_WORK/generic-change.err"
-grep -q '\[kmi\].*miss' "$KMI_WORK/generic-change.err"
+grep -q '\[kmi\].*incremental fallback.*new monomorphized specialization' \
+  "$KMI_WORK/generic-change.err"
 test "$("$KMI_WORK/generic-change/main$EXE")" = "42"
 echo "KMI cache pins OK"
 

@@ -3125,6 +3125,17 @@ given TypeChecker {
         self,
         nodes: List[Pair[LoadedNode, List[String]]],
         retain_checked_template_bodies: Bool,
+    ): TypedProgram = self.check_loaded_nodes_incremental(
+        nodes,
+        retain_checked_template_bodies,
+        Set[String].new(),
+    );
+
+    public check_loaded_nodes_incremental(
+        self,
+        nodes: List[Pair[LoadedNode, List[String]]],
+        retain_checked_template_bodies: Bool,
+        cached_module_paths: Set[String],
     ): TypedProgram = {
         let debug_progress = self.sema_progress_debug_enabled();
         if debug_progress then {
@@ -3210,6 +3221,9 @@ given TypeChecker {
         // Register every top-level `let` before any check runs, so a reference
         // can force the check of the global it names -- in any module.
         for pair in nodes then {
+            if cached_module_paths.contains(pair.second.join_to_string(".")) then {
+                continue;
+            };
             self.storage.file_path = pair.first.source_file;
             self.storage.module_path = pair.second;
             self.storage.test_context = pair.first.test_context;
@@ -3221,6 +3235,9 @@ given TypeChecker {
             );
         };
         for pair in nodes then {
+            if cached_module_paths.contains(pair.second.join_to_string(".")) then {
+                continue;
+            };
             self.storage.test_context = pair.first.test_context;
             if pair.first.decl is .CompileTimeLetDecl(...) then {
                 self.storage.file_path = pair.first.source_file;
@@ -3247,6 +3264,10 @@ given TypeChecker {
         let skip_call_family = self.skip_call_family_debug_enabled();
         let skip_member_path = self.skip_member_path_debug_enabled();
         for pair in nodes then {
+            if cached_module_paths.contains(pair.second.join_to_string(".")) then {
+                checked_decl_count += 1;
+                continue;
+            };
             self.storage.current_node_is_test = pair.first.is_test;
             self.storage.test_context = pair.first.test_context;
             if pair.first.decl is .CompileTimeLetDecl(...) then {
@@ -4378,6 +4399,7 @@ given TypeChecker {
                         Option[TypedExpr].None(),
                         Option[List[Symbol]].Some(checked_params),
                         Option[Type].Some(checked_return_type),
+                        true,
                     );
                 };
                 let mutable param_types = List[Type].new();
@@ -4458,6 +4480,7 @@ given TypeChecker {
                         Option[TypedExpr].None(),
                         Option[List[Symbol]].Some(checked_params),
                         Option[Type].Some(checked_return_type),
+                        false,
                     );
                 } else {
                     // Non-generic intrinsic: resolve types eagerly

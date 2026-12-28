@@ -34,7 +34,7 @@
 | [`cffi-design-implementation.md`](cffi-design-implementation.md) | CFFI 落地：P1 foreign 引用/定义、C 名槽位；P2 `c_sources`/`target`、导出头、C 管线；P3 `#if` 条件编译 |
 | [`std-capability-implementation.md`](std-capability-implementation.md) | P0 标准库能力规划的审计、内部探针与公开 API 门禁 |
 | [`testing-implementation.md`](testing-implementation.md) | `#test` / `#if test` / `#expect`、std/testing、双编译器 runner 与 CLI 落点 |
-| [`kmi-cache-implementation.md`](kmi-cache-implementation.md) | KMI v2 闭图缓存边界、指纹、泛型失效、校验失败与 warm build 门禁 |
+| [`kmi-cache-implementation.md`](kmi-cache-implementation.md) | KMI v3 模块语义增量、闭图指纹、泛型失效、校验失败与 warm build 门禁 |
 
 写法：
 
