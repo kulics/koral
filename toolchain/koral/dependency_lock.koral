@@ -1,0 +1,562 @@
+using "std/json" { ... };
+using "std/os" { ... };
+using "std/proc" { ... };
+
+public type SemVersion(
+    protected major: Int,
+    protected minor: Int,
+    protected patch: Int,
+    protected fourth: Int,
+    protected component_count: Int,
+);
+
+private type VersionRequirement(
+    protected operator: String,
+    protected version: SemVersion,
+);
+
+public type LockedDependency(
+    protected key: String,
+    protected source: String,
+    protected constraint: String,
+    protected version: String,
+    protected revision: String,
+);
+
+public type DependencyLock(
+    protected dependencies: Dict[String, LockedDependency],
+);
+
+private let parse_semver(text: String): Result[SemVersion] = {
+    let mutable parts = List[String].new();
+    for part in text.trim_ascii().split(".") then {
+        parts.push(part);
+    };
+    if parts.count() < 2 or parts.count() > 4 then {
+        return Result[SemVersion].Error(
+            "'\(text)' is not a dotted numeric version",
+        );
+    };
+    let mutable values = List[Int].new();
+    for part in parts then {
+        if part.is_empty() then {
+            return Result[SemVersion].Error(
+                "'\(text)' contains an empty version component",
+            );
+        };
+        for index in 0..<part.count() then {
+            let byte = part[index];
+            if byte < '0' or byte > '9' then {
+                return Result[SemVersion].Error(
+                    "'\(text)' is not a dotted numeric version",
+                );
+            };
+        };
+        when Int.parse(part) in {
+            .Ok(value) then values.push(value),
+            .Error(_) then return Result[SemVersion].Error(
+                "'\(text)' contains an invalid version component",
+            ),
+        };
+    };
+    let component_count = values.count();
+    while values.count() < 4 then {
+        values.push(0);
+    };
+    return Result[SemVersion].Ok(
+        SemVersion(
+            values[0],
+            values[1],
+            values[2],
+            values[3],
+            component_count,
+        ),
+    );
+};
+
+private let parse_tag_semver(tag: String): Option[SemVersion] = {
+    let text = if tag.starts_with("v") then tag.trim_prefix("v") else tag;
+    return when parse_semver(text) in {
+        .Ok(version) then Option[SemVersion].Some(version),
+        .Error(_) then Option[SemVersion].None(),
+    };
+};
+
+private let compare_semver(left: SemVersion, right: SemVersion): Int = {
+    if left.major != right.major then {
+        return if left.major < right.major then -1 else 1;
+    };
+    if left.minor != right.minor then {
+        return if left.minor < right.minor then -1 else 1;
+    };
+    if left.patch != right.patch then {
+        return if left.patch < right.patch then -1 else 1;
+    };
+    if left.fourth != right.fourth then {
+        return if left.fourth < right.fourth then -1 else 1;
+    };
+    return 0;
+};
+
+private let caret_upper(version: SemVersion): SemVersion = {
+    if version.major > 0 then {
+        return SemVersion(version.major + 1, 0, 0, 0, 4);
+    };
+    if version.minor > 0 then {
+        return SemVersion(0, version.minor + 1, 0, 0, 4);
+    };
+    if version.patch > 0 then {
+        return SemVersion(0, 0, version.patch + 1, 0, 4);
+    };
+    if version.fourth > 0 then {
+        return SemVersion(0, 0, 0, version.fourth + 1, 4);
+    };
+    if version.component_count == 2 then {
+        return SemVersion(0, 1, 0, 0, 4);
+    };
+    if version.component_count == 3 then {
+        return SemVersion(0, 0, 1, 0, 4);
+    };
+    return SemVersion(0, 0, 0, 1, 4);
+};
+
+private let parse_version_requirement(text: String): Result[VersionRequirement] = {
+    let mutable rest = text.trim_ascii();
+    let mutable operator = "=";
+    for candidate in [">=", "<=", "^", "~", ">", "<", "="] then {
+        if rest.starts_with(candidate) then {
+            operator = candidate;
+            rest = rest.trim_prefix(candidate).trim_ascii();
+            break;
+        };
+    };
+    let version = parse_semver(rest) or return;
+    return Result[VersionRequirement].Ok(
+        VersionRequirement(operator, version),
+    );
+};
+
+private let version_requirement_matches(
+    version: SemVersion,
+    requirement: VersionRequirement,
+): Bool = {
+    let compared = compare_semver(version, requirement.version);
+    return when requirement.operator in {
+        "=" then compared == 0,
+        ">" then compared > 0,
+        ">=" then compared >= 0,
+        "<" then compared < 0,
+        "<=" then compared <= 0,
+        "~" then {
+            let upper = SemVersion(
+                requirement.version.major,
+                requirement.version.minor + 1,
+                0,
+                0,
+                4,
+            );
+            compared >= 0 and compare_semver(version, upper) < 0
+        },
+        "^" then {
+            let upper = caret_upper(requirement.version);
+            compared >= 0 and compare_semver(version, upper) < 0
+        },
+        _ then false,
+    };
+};
+
+public let dependency_version_satisfies(
+    version: String,
+    constraint: String,
+): Result[Bool] = {
+    let parsed_version = parse_semver(version) or return;
+    let requirement = parse_version_requirement(constraint) or return;
+    return Result[Bool].Ok(
+        version_requirement_matches(parsed_version, requirement),
+    );
+};
+
+public let choose_dependency_tag(
+    tags_text: String,
+    constraint: String,
+): Result[Pair[String, String]] = {
+    let requirement = parse_version_requirement(constraint) or return;
+    let mutable best_tag = Option[String].None();
+    let mutable best_version = Option[SemVersion].None();
+    for raw in tags_text.lines() then {
+        let tag = raw.trim_ascii();
+        if tag.is_empty() then {
+            continue;
+        };
+        when parse_tag_semver(tag) in {
+            .Some(version) then {
+                if not version_requirement_matches(version, requirement) then {
+                    continue;
+                };
+                when best_version in {
+                    .Some(existing) then {
+                        let order = compare_semver(version, existing);
+                        if order > 0 or (order == 0 and tag < (best_tag or else "")) then {
+                            best_version = Option[SemVersion].Some(version);
+                            best_tag = Option[String].Some(tag);
+                        };
+                    },
+                    .None() then {
+                        best_version = Option[SemVersion].Some(version);
+                        best_tag = Option[String].Some(tag);
+                    },
+                };
+            },
+            .None() then {},
+        };
+    };
+    when best_tag in {
+        .Some(tag) then Result[Pair[String, String]].Ok(
+            Pair[String, String](
+                tag,
+                if tag.starts_with("v") then tag.trim_prefix("v") else tag,
+            ),
+        ),
+        .None() then Result[Pair[String, String]].Error(
+            "no git tag satisfies version constraint '\(constraint)'",
+        ),
+    }
+};
+
+public let dependency_lock_path(project_dir: String): String =
+    project_dir.to_path().join("koral.lock").normalize().to_string();
+
+private let is_hex_revision(revision: String): Bool = {
+    if revision.count() != 40 and revision.count() != 64 then {
+        return false;
+    };
+    for index in 0..<revision.count() then {
+        let byte = revision[index];
+        if not (
+            (byte >= '0' and byte <= '9')
+            or (byte >= 'a' and byte <= 'f')
+            or (byte >= 'A' and byte <= 'F')
+        ) then {
+            return false;
+        };
+    };
+    return true;
+};
+
+private let lock_string_field(
+    item: FrozenDict[String, JsonValue],
+    dependency_key: String,
+    field: String,
+): Result[String] = {
+    let value = item.get(field) or else {
+        return Result[String].Error(
+            "invalid koral.lock: missing '\(dependency_key).\(field)'",
+        );
+    };
+    return when value.as_string() in {
+        .Some(text) then Result[String].Ok(text),
+        .None() then Result[String].Error(
+            "invalid koral.lock: '\(dependency_key).\(field)' must be a string",
+        ),
+    };
+};
+
+public let load_dependency_lock(
+    project_dir: String,
+): Result[Option[DependencyLock]] = {
+    let path = dependency_lock_path(project_dir);
+    if not path_exists(path.to_path()) then {
+        return Result[Option[DependencyLock]].Ok(
+            Option[DependencyLock].None(),
+        );
+    };
+    let text = read_text_file(path.to_path()) or return;
+    let value = JsonValue.parse(text) or let error in {
+        return Result[Option[DependencyLock]].Error(
+            "invalid koral.lock: \(error.message())",
+        );
+    };
+    let root = value.as_object() or else {
+        return Result[Option[DependencyLock]].Error(
+            "invalid koral.lock: root must be an object",
+        );
+    };
+    let lock_version = root.get("version") or else {
+        return Result[Option[DependencyLock]].Error(
+            "invalid koral.lock: missing version",
+        );
+    };
+    if lock_version.as_int() != Option[Int].Some(1) then {
+        return Result[Option[DependencyLock]].Error(
+            "invalid koral.lock: unsupported schema version",
+        );
+    };
+    let dependencies_value = root.get("dependencies") or else {
+        return Result[Option[DependencyLock]].Error(
+            "invalid koral.lock: missing dependencies",
+        );
+    };
+    let dependencies_object = dependencies_value.as_object() or else {
+        return Result[Option[DependencyLock]].Error(
+            "invalid koral.lock: dependencies must be an object",
+        );
+    };
+    let mutable dependencies = Dict[String, LockedDependency].new();
+    for entry in dependencies_object then {
+        let key = entry.first;
+        let item = entry.second.as_object() or else {
+            return Result[Option[DependencyLock]].Error(
+                "invalid koral.lock: dependency '\(key)' must be an object",
+            );
+        };
+        if item.count() != 4 then {
+            return Result[Option[DependencyLock]].Error(
+                "invalid koral.lock: dependency '\(key)' has unsupported fields",
+            );
+        };
+        let source = lock_string_field(item, key, "source") or return;
+        let constraint = lock_string_field(item, key, "constraint") or return;
+        let version = lock_string_field(item, key, "version") or return;
+        let revision = lock_string_field(item, key, "revision") or return;
+        let matches = dependency_version_satisfies(version, constraint) or let error in {
+            return Result[Option[DependencyLock]].Error(
+                "invalid koral.lock: dependency '\(key)': \(error.message())",
+            );
+        };
+        if not matches then {
+            return Result[Option[DependencyLock]].Error(
+                "invalid koral.lock: dependency '\(key)' version '\(version)' violates '\(constraint)'",
+            );
+        };
+        if source.is_empty() or not is_hex_revision(revision) then {
+            return Result[Option[DependencyLock]].Error(
+                "invalid koral.lock: dependency '\(key)' has invalid source or revision",
+            );
+        };
+        dependencies.insert(
+            key,
+            LockedDependency(key, source, constraint, version, revision),
+        );
+    };
+    return Result[Option[DependencyLock]].Ok(
+        Option[DependencyLock].Some(DependencyLock(dependencies)),
+    );
+};
+
+public let write_dependency_lock(
+    project_dir: String,
+    lock: DependencyLock,
+): Result[Void] = {
+    let mutable names = List[String].new();
+    for entry in lock.dependencies then {
+        names.push(entry.first);
+    };
+    names.sort();
+    let mutable records = Dict[String, JsonValue].new();
+    for name in names then {
+        let record = lock.dependencies.get(name) or else {
+            return Result[Void].Error(
+                "cannot write koral.lock: missing dependency '\(name)'",
+            );
+        };
+        let mutable fields = Dict[String, JsonValue].new();
+        fields.insert("source", JsonValue.String(record.source));
+        fields.insert("constraint", JsonValue.String(record.constraint));
+        fields.insert("version", JsonValue.String(record.version));
+        fields.insert("revision", JsonValue.String(record.revision));
+        records.insert(
+            name,
+            JsonValue.Object(fields.to_frozen_dict()),
+        );
+    };
+    let mutable root = Dict[String, JsonValue].new();
+    root.insert("version", JsonValue.Number(JsonNumber.from_int(1)));
+    root.insert(
+        "dependencies",
+        JsonValue.Object(records.to_frozen_dict()),
+    );
+    let path = dependency_lock_path(project_dir);
+    let temporary = path + ".tmp";
+    write_text_file(
+        temporary.to_path(),
+        content = JsonValue.Object(root.to_frozen_dict()).to_string_pretty() + "\n",
+    ) or return;
+    if path_exists(path.to_path()) then {
+        remove_file(path.to_path()) or return;
+    };
+    rename_path(temporary.to_path(), to = path.to_path()) or return;
+    return Result[Void].Ok({});
+};
+
+public let dependency_git_output(args: List[String]): Result[String] = {
+    let output = Command.new("git").args(args).run_output() or return;
+    if not output.is_success() then {
+        let detail = output.stderr_text_lossy().trim_ascii();
+        if detail.is_empty() then {
+            return Result[String].Error("git command failed");
+        };
+        return Result[String].Error(detail);
+    };
+    return Result[String].Ok(output.stdout_text_lossy().trim_ascii());
+};
+
+private type PendingDependency(
+    protected dependency: DepConfig,
+    protected owner_dir: String,
+);
+
+private let fetched_dependency_dir(
+    project_dir: String,
+    dep_key: String,
+): String = project_dir.to_path().join(".requires").join(dep_key).normalize().to_string();
+
+private let dependency_source_dir(
+    pending: PendingDependency,
+    project_dir: String,
+): Result[String] = {
+    let dependency = pending.dependency;
+    if dependency.source.starts_with("path:") then {
+        let relative = dependency.source.trim_prefix("path:");
+        if relative.is_empty() then {
+            return Result[String].Error(
+                "dependency '\(dependency.key)' has an empty path source",
+            );
+        };
+        return Result[String].Ok(
+            pending.owner_dir.to_path().join(relative).normalize().to_string(),
+        );
+    };
+    return Result[String].Ok(
+        fetched_dependency_dir(project_dir, dependency.key),
+    );
+};
+
+private let validate_manifest_version(
+    dependency: DepConfig,
+    directory: String,
+): Result[ProjectConfig] = {
+    let config = load_config(directory) or return;
+    if config.package != dependency.key then {
+        return Result[ProjectConfig].Error(
+            "dependency '\(dependency.key)' resolved to package '\(config.package)'",
+        );
+    };
+    let matches = dependency_version_satisfies(
+        config.version,
+        dependency.version,
+    ) or return;
+    if not matches then {
+        return Result[ProjectConfig].Error(
+            "dependency '\(dependency.key)' version '\(config.version)' does not satisfy '\(dependency.version)'",
+        );
+    };
+    return Result[ProjectConfig].Ok(config);
+};
+
+public let validate_locked_dependencies(
+    project_dir: String,
+    config: ProjectConfig,
+): Result[Void] = {
+    let mutable pending = List[PendingDependency].new();
+    for entry in config.dependencies then {
+        pending.push(PendingDependency(entry.second, project_dir));
+    };
+    let lock_opt = load_dependency_lock(project_dir) or return;
+    let mutable seen_specs = Dict[String, String].new();
+    let mutable visited_fetched = Set[String].new();
+    let mutable cursor = 0;
+    while cursor < pending.count() then {
+        let item = pending[cursor];
+        cursor += 1;
+        let dependency = item.dependency;
+        let mutable spec = dependency.source + "\n" + dependency.version + "\n";
+        if dependency.source.starts_with("path:") then {
+            spec = spec + item.owner_dir;
+        };
+        when seen_specs.get(dependency.key) in {
+            .Some(existing) then {
+                if existing != spec then {
+                    return Result[Void].Error(
+                        "dependency '\(dependency.key)' resolves with conflicting sources or constraints",
+                    );
+                };
+                continue;
+            },
+            .None() then seen_specs.insert(dependency.key, spec),
+        };
+
+        let directory = dependency_source_dir(item, project_dir) or return;
+        if dependency.source.starts_with("path:") then {
+            let child = validate_manifest_version(dependency, directory) or return;
+            for entry in child.dependencies then {
+                pending.push(PendingDependency(entry.second, directory));
+            };
+            continue;
+        };
+
+        visited_fetched.insert(dependency.key);
+        let lock = lock_opt or else {
+            return Result[Void].Error(
+                "fetched dependency '\(dependency.key)' is not locked; run 'koral get' first",
+            );
+        };
+        let record = lock.dependencies.get(dependency.key) or else {
+            return Result[Void].Error(
+                "dependency '\(dependency.key)' is not in koral.lock; run 'koral get'",
+            );
+        };
+        if record.source != dependency.source
+            or record.constraint != dependency.version then {
+            return Result[Void].Error(
+                "koral.lock does not match the manifest for dependency '\(dependency.key)'",
+            );
+        };
+        if not path_exists(directory.to_path()) then {
+            return Result[Void].Error(
+                "dependency '\(dependency.key)' is not fetched; run 'koral get'",
+            );
+        };
+        let revision = dependency_git_output(
+            ["-C", directory, "rev-parse", "HEAD"],
+        ) or let error in {
+            return Result[Void].Error(
+                "dependency '\(dependency.key)' is not a valid git checkout: \(error.message())",
+            );
+        };
+        if revision != record.revision then {
+            return Result[Void].Error(
+                "dependency '\(dependency.key)' is at \(revision), but koral.lock pins \(record.revision); run 'koral get'",
+            );
+        };
+        let dirty = dependency_git_output(
+            ["-C", directory, "status", "--porcelain", "--untracked-files=all"],
+        ) or return;
+        if not dirty.is_empty() then {
+            return Result[Void].Error(
+                "dependency '\(dependency.key)' has uncommitted or untracked changes",
+            );
+        };
+        let child = validate_manifest_version(dependency, directory) or return;
+        if child.version != record.version then {
+            return Result[Void].Error(
+                "dependency '\(dependency.key)' version '\(child.version)' does not match locked version '\(record.version)'",
+            );
+        };
+        for entry in child.dependencies then {
+            pending.push(PendingDependency(entry.second, directory));
+        };
+    };
+    when lock_opt in {
+        .Some(lock) then {
+            for entry in lock.dependencies then {
+                if not visited_fetched.contains(entry.first) then {
+                    return Result[Void].Error(
+                        "koral.lock contains unreachable dependency '\(entry.first)'; run 'koral get'",
+                    );
+                };
+            };
+        },
+        .None() then {},
+    };
+    return Result[Void].Ok({});
+};

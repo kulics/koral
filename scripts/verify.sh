@@ -376,9 +376,95 @@ for pkg in compiler std tests/compiler-runner; do
 done
 echo "project layout OK"
 
+# ── dependency lock pin ───────────────────────────────────────────────────────
+# A remote source may move its default branch independently of the root
+# manifest. `get` resolves semver once into koral.lock; every later get/build
+# uses the pinned Git revision until the lock or constraint is explicitly
+# refreshed.
+say "0c. dependency lock reproducibility pin"
+DEP_WORK="$WORK/dependency-lock"
+DEP_REPO="$DEP_WORK/repo"
+DEP_APP="$DEP_WORK/app"
+mkdir -p "$DEP_REPO" "$DEP_APP"
+(
+  cd "$DEP_REPO"
+  git init -q
+  git config user.email "koral-verify@example.invalid"
+  git config user.name "Koral Verify"
+  cat > koral.toml <<'EOF'
+[package]
+name = "locked_dep"
+version = "1.0.0"
+
+[main]
+entry = "locked_dep.koral"
+EOF
+  cat > locked_dep.koral <<'EOF'
+public let dependency_value(): Int = 1;
+EOF
+  git add .
+  git commit -qm "locked dependency 1.0.0"
+  git tag 1.0.0
+  cat > koral.toml <<'EOF'
+[package]
+name = "locked_dep"
+version = "2.0.0"
+
+[main]
+entry = "locked_dep.koral"
+EOF
+  cat > locked_dep.koral <<'EOF'
+public let dependency_value(): Int = 2;
+EOF
+  git add .
+  git commit -qm "locked dependency 2.0.0"
+  git tag 2.0.0
+)
+V1="$(git -C "$DEP_REPO" rev-list -n 1 1.0.0)"
+V2="$(git -C "$DEP_REPO" rev-list -n 1 2.0.0)"
+cat > "$DEP_APP/koral.toml" <<EOF
+[package]
+name = "locked_app"
+version = "0.1.0"
+
+[main]
+entry = "main.koral"
+
+[dependencies.locked_dep]
+source = "$DEP_REPO"
+version = "^1.0.0"
+EOF
+cat > "$DEP_APP/main.koral" <<'EOF'
+using "locked_dep" { dependency_value };
+let main(): Void = println(dependency_value());
+EOF
+(
+  cd "$DEP_APP"
+  "$KORAL_TOOL" get
+  test "$(git -C .requires/locked_dep rev-parse HEAD)" = "$V1"
+  grep -q '"version": "1.0.0"' koral.lock
+  grep -q "$V1" koral.lock
+  "$KORAL_TOOL" get
+  test "$(git -C .requires/locked_dep rev-parse HEAD)" = "$V1"
+  "$KORAL_TOOL" build
+  test "$(".build/locked_app$EXE")" = "1"
+  git -C .requires/locked_dep checkout -q --detach "$V2"
+  if "$KORAL_TOOL" build \
+    > "$DEP_WORK/tampered.out" 2> "$DEP_WORK/tampered.err"; then
+    echo "dependency lock pin failed: a manually moved checkout built" >&2
+    exit 1
+  fi
+  grep -q "koral.lock pins" "$DEP_WORK/tampered.err"
+  "$KORAL_TOOL" get
+  test "$(git -C .requires/locked_dep rev-parse HEAD)" = "$V1"
+  "$KORAL_TOOL" build
+  test "$(".build/locked_app$EXE")" = "1"
+)
+echo "dependency lock reproducibility OK"
+
 # Trust boundary: the harness is built by pinned stage0, never by the
 # implementation under test.
-say "0c. build test harness (with stage0)"
+say "0d. build test harness (with stage0)"
 "$STAGE0" build \
   --package-config tests/compiler-runner/koral.toml \
   --target-module compiler_runner \

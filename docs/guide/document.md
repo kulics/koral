@@ -3616,6 +3616,12 @@ package, Koral reports the ambiguity instead of choosing one.
   formatter fixtures, generated inputs, anything `.koral` that no module may
   claim. Optional. The compiler never reads it; `koral lint` does.
 
+Remote dependencies are resolved with `koral get`. The generated `koral.lock` is
+the exact build input: it records each reachable git dependency's source,
+semver constraint, package version, and commit revision. Repeated `koral get`
+uses that revision; `koral get --update` re-resolves. `build`, `check`, `run`,
+and `test` reject a missing, stale, dirty, or manually moved checkout.
+
 `koral lint` reviews the project's layout, separately from compiling it. Its one
 check today: every `.koral` file under the package root must belong to exactly
 one module's closure. A file nobody claims is compiled nowhere and checked by

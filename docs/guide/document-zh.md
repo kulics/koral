@@ -3454,6 +3454,11 @@ exclude = ["test/cases"]
 - **`[lint].exclude`**：**不是包源码**的包根相对路径——格式化器夹具、生成输入，任何不该被模块认领的
   `.koral`。可选。**编译器不读它**，`koral lint` 读。
 
+远程依赖用 `koral get` 解析。生成的 `koral.lock` 是精确构建输入，记录可达 git
+依赖的 source、semver 约束、package version 与 commit revision。重复 `koral get`
+复用 revision；只有 `koral get --update` 重新解析。`build`、`check`、`run`、`test`
+遇到 lock 缺失、约束漂移、checkout 污染或手工切换 revision 都会拒绝。
+
 `koral lint` 检查工程布局，与编译分开。今天只查一条：包根下每个 `.koral` 文件必须属于
 恰好一个模块的闭包。没人认领的文件不在任何编译单元里、不被任何检查覆盖——最常见的原因是
 少写了一行 `using`。`koral build` 与 `koral check` 会先跑同一条检查。

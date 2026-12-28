@@ -23,7 +23,7 @@ private type TestCommand(
     verbose: Bool,
     isolate: Bool,
 );
-private type GetCommand(packages: List[String]);
+private type GetCommand(packages: List[String], update: Bool);
 private type FormatCommand(files: List[String]);
 private type CleanCommand();
 private type VersionCommand();
@@ -306,14 +306,23 @@ private let test_command_spec(): CliSpec[TestCommand] =
     );
 
 private let get_command_spec(): CliSpec[GetCommand] =
-    CliSpec[GetCommand].command("get", create = () => GetCommand(List[String].new())).with_help(
+    CliSpec[GetCommand].command("get", create = () => GetCommand(
+        List[String].new(),
+        false,
+    )).with_help(
         "Download dependencies",
+    ).flag(
+        "update",
+        help = "Re-resolve matching versions and refresh koral.lock",
+        apply = (command) => Result[GetCommand].Ok(
+            GetCommand(command.packages, true),
+        ),
     ).argument_config(
         CliArgumentConfig.new("package").with_repeatable(),
         apply = (command, token) => {
             let packages = command.packages.clone();
             packages.push(token);
-            return Result[GetCommand].Ok(GetCommand(packages));
+            return Result[GetCommand].Ok(GetCommand(packages, command.update));
         },
     );
 
@@ -405,9 +414,13 @@ private let test_action(command: TestCommand): KoralAction = {
     return KoralAction(() => cmd_test(List[String].new(), flags));
 };
 
-private let get_action(command: GetCommand): KoralAction = KoralAction(
-    () => cmd_get(command.packages, Dict[String, String].new()),
-);
+private let get_action(command: GetCommand): KoralAction = {
+    let flags = Dict[String, String].new();
+    if command.update then {
+        flags.insert("--update", "");
+    };
+    return KoralAction(() => cmd_get(command.packages, flags));
+};
 
 private let format_action(command: FormatCommand): KoralAction = KoralAction(
     () => cmd_format(command.files, Dict[String, String].new()),

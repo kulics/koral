@@ -468,7 +468,7 @@ version = "^1.2"
 | 源码名 | `using` 里写什么 | `dependencies` 的 key |
 | 身份 | 这是不是同一个包 | `source` |
 | 获取位置 | 去哪下载 | `source` |
-| 精确版本 + 内容哈希 | 用的是哪一版、有没有被篡改 | **`koral.lock`**（§5.5） |
+| 精确版本 + Git revision | 用的是哪一版、有没有被篡改 | **`koral.lock`**（§5.5） |
 
 > 身份与获取位置**故意合一**（同 Go 的 module path）：一个 URL 天下唯一，不必再有第二套标识。
 > 源码名是独立的第三件事——所以去中心不影响源码可读性。
@@ -547,33 +547,30 @@ module_deps(M) = { 每条 using "…" { … } 指到的模块 }   // 合并不�
 
 #### 5.5 `koral.lock`：整棵依赖树
 
-> ⚠️ **本节是设计稿，尚未实现。** `koral.lock` / `koral lock` / `koral update` 目前只出现在
-> 错误文案里，编译器没有读写 lockfile 的实现。本节描述的是目标形态。
-
-根工程生成、**提交进版本库**，记录解析后的**完整依赖树**：
+状态：v1 已实现。根工程执行 `koral get` 生成并**提交进版本库**，记录解析后的远程依赖闭包：
 
 ```json
 {
   "version": 1,
-  "packages": {
-    "https://github.com/me/httpr": {
+  "dependencies": {
+    "httpr": {
+      "source": "https://github.com/me/httpr",
+      "constraint": "^0.4.0",
       "version": "0.4.1",
-      "hash": "sha256-…",
-      "dependencies": { "slug": "path:../slug" }
-    },
-    "path:../slug": {
-      "version": "1.2.0",
-      "hash": "sha256-…",
-      "dependencies": {}
+      "revision": "<git-object-id>"
     }
   }
 }
 ```
 
-- **key 是 `source`**（身份），值含**精确版本**、**内容哈希**、以及该包自己的依赖解析结果；
-- **覆盖全树**——直接依赖与传递依赖都钉住（同 Go `go.sum`、npm `package-lock.json`、Nix `flake.lock`）；
-- **首次生成**时抓取并记录哈希，**其后每次构建校验**，不匹配即报错；
-- 生成锁文件是一次显式操作（`koral lock` / 首次 build），刷新需显式（`koral update`）；
+- **key 是依赖名**（manifest 的 `[dependencies.<key>]`）；值同时保留 `source` 与写下的约束；
+- **覆盖远程依赖闭包**——直接与传递 `git` 依赖都钉住；`path:` 依赖是显式本地输入，
+  build 仍校验其 package version，但不伪造一个可移植的内容 pin；
+- Git `revision` 是精确 commit object id，也就是该次 checkout 的内容身份；branch/tag 移动不会改变 lock；
+- 普通 `koral get` 优先使用 lock，重复执行不会漂移；`koral get --update [name]` 才重新按
+  semver 选择并刷新 lock；
+- `build` / `check` / `run` / `test` 在进入编译器前验证 lock 的 source、constraint、version、
+  HEAD revision 与工作树 cleanliness；缺失、漂移、篡改和 manifest 改约束都显式报错；
 - **`std` 不进 lockfile**——它是 built-in，随工具链分发，身份即工具链版本。
 
 
@@ -651,18 +648,19 @@ module_deps(M) = { 每条 using "…" { … } 指到的模块 }   // 合并不�
 | 源码名 | `using` 里写什么 | `dependencies` 的 key |
 | **位置 / 身份** | 去哪下载、是不是同一个包 | `dependencies[*].source`（**不含 ref**） |
 | **版本约束** | 能接受哪一版 | `dependencies[*].version`（semver 区间） |
-| **精确版本 + 哈希** | 用的是哪一版、有没有被篡改 | **`koral.lock`**（覆盖全树） |
+| **精确版本 + Git revision** | 用的是哪一版、有没有被篡改 | **`koral.lock`**（覆盖远程闭包） |
 
 `source` 只管位置，`version` 只管约束，两者不重叠；ref（tag / commit）不写进 manifest，由 lockfile 的解析结果决定。
 
 #### 11.2 完整性覆盖全树（已定）
 
-`koral.lock`（§5.5）记录**整棵依赖树**的 `source` + `version` + `hash`，根工程生成并提交。
+`koral.lock`（§5.5）记录远程依赖闭包的 `source` + `constraint` + `version` + Git revision，
+根工程生成并提交；path 依赖仍由本地源码与 manifest version 决定。
 
 | | 机制 | 消费方首次抓取就校验 | 覆盖范围 |
 | --- | --- | --- | --- |
 | Zig | `build.zig.zon` 的 `.hash` | ✓（哈希在 manifest） | 直接依赖 |
-| **Koral** | **`koral.lock`** | ✗（首次生成时记录） | **全树** |
+| **Koral** | **`koral.lock`** | ✗（`koral get` 生成） | **远程闭包 + path 版本校验** |
 | Go | `go.sum` | ✗ | 全树 |
 | npm | `package-lock.json` | ✗ | 全树 |
 
@@ -990,7 +988,7 @@ Koral 里**类型是命名空间**（`String.new` 可以），**模块不是**�
 | 身份 = 获取位置 | 是（module path） | 否（registry 名） | 否（registry 名） | **是（`source` + 入口位置）** |
 | 改名 | 只改标识符 | `imports` 字段 | `foo = { package = "bar" }` | **换 `dependencies` 的 key** |
 | 无 registry 可用 | ✓ `GOPROXY=direct` | ✗ | ✗ | **✓ `source` 是 URL/git/path** |
-| 哈希钉住 | `go.sum` | `package-lock.json` | `Cargo.lock` | **`koral.lock`（全树）** |
+| 内容身份钉住 | `go.sum` | `package-lock.json` | `Cargo.lock` | **`koral.lock`（Git revision）** |
 | 构建图来源 | import 语句 | import 语句 | `mod` / `use` | **`using`（派生）** |
 | 依赖声明 | `go.mod` `require` | `dependencies` | `[dependencies]` | **`dependencies`** |
 | 全量导入 | 无 | `import *` | `use foo::*` | **`{ ... }`** |
@@ -1053,7 +1051,7 @@ Koral 里**类型是命名空间**（`String.new` 可以），**模块不是**�
 
 | 事项 | 搁置条件 / **触发即做** |
 | --- | --- |
-| **§5.3.1 模块身份 =（`source`，入口位置）** | **有期限。** 今天 C 符号本来就不稳定（两端 DefId 编号不同），咬不到人；但它在为一个还不存在的消费者（稳定 ABI）定契约。**触发条件：`koral.lock` / 分开编译 / 预编译产物 / FFI 插件面中任一落地之前必须先做它**，之后改就是破坏性变更。届时还要定两件：`source` 怎么编码成符号前缀、`path:` 依赖（按设计不是稳定身份）算不算稳定 |
+| **§5.3.1 模块身份 =（`source`，入口位置）** | **有期限。** `koral.lock` v1 只表达 build-time Git checkout，不承诺模块/C/ABI 稳定。**触发条件仍是稳定分开编译、稳定 KMI、预编译产物或 FFI 插件面**——届时先定 `source` 编码与 `path:` 身份，再复用 lock，不能把当前 lock key 升格成 ABI |
 | §5.2 `modules` 降为对外命名表 | 行为已成立（本地模块不登记就能用，`--target-module` 只收名字正好就是导出表的定义）。只剩措辞。**触发条件：下次动 manifest 时顺手改**，不单独立项 |
 | 方法面诊断的提示缺口 | `given String: ToPath` 这类走**泛型模板**注册的，两端都只报 `Member 'to_path' not found`、不带「trait 提供但不在作用域」那句（方法表路径的 `Robot.say` / `File.read` 有）。**触发条件：下次动方法查找时补** |
 | 撞名机制是约定不是机制 | 生产代码里 `as` 别名 0 处、`not` 排除 0 处（唯一真用法在 koralfmt 往返夹具）。今天拦住撞名的是命名约定（`IoError` 不叫 `Error`）。**触发条件：二选一**——补用例让消歧路径跑起来，或承认是约定并把文档里「机制拦住」改口 |

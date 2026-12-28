@@ -5,78 +5,235 @@
 using "std/os" { ... };
 using "std/proc" { ... };
 
-private let run_git_command(
-    dep_key: String,
-    failure_label: String,
-    mutable cmd: Command,
-): Bool = {
-    cmd.with_stdout(IoRedirect.Inherit());
-    cmd.with_stderr(IoRedirect.Inherit());
-    let status = cmd.run() or let e in {
-        error_msg("git \(failure_label) failed for \(dep_key): \(e.message())");
-        return false;
-    };
-
-    if not status.is_success() then {
-        error_msg("git \(failure_label) failed for \(dep_key)");
-        return false;
-    };
-
-    return true;
-};
-
-/// Check if git is available
+/// Check if git is available.
 let find_git(): Bool = {
-    let mutable cmd = Command.new("git");
-    cmd.arg("--version");
-    cmd.with_stdout(IoRedirect.Null());
-    cmd.with_stderr(IoRedirect.Null());
-    let status = cmd.run() or else {
+    let output = Command.new("git").arg("--version").run_output() or else {
         return false;
     };
-    return status.is_success();
+    return output.is_success();
 };
 
-/// Clone or update a single dependency
-let fetch_dependency(dep_key: String, dep: DepConfig, requires_dir: String): Bool = {
-    let target = requires_dir + "/" + dep_key;
-    status_msg("Fetching", "\(dep_key) from \(dep.source)");
-
-    if path_exists(target.to_path()) then {
-        return run_git_command(
-            dep_key,
-            "pull",
-            Command.new("git").arg("-C").arg(target).arg("pull"),
+private let checkout_is_clean(target: String, dep_key: String): Result[Void] = {
+    let dirty = dependency_git_output(
+        ["-C", target, "status", "--porcelain", "--untracked-files=all"],
+    ) or let error in {
+        return Result[Void].Error(
+            "cannot inspect dependency '\(dep_key)': \(error.message())",
         );
     };
+    if not dirty.is_empty() then {
+        return Result[Void].Error(
+            "dependency '\(dep_key)' has uncommitted or untracked changes",
+        );
+    };
+    return Result[Void].Ok({});
+};
 
-    if not run_git_command(
-        dep_key,
-        "clone",
-        Command.new("git").arg("clone").arg(dep.source).arg(target),
-    ) then {
-        return false;
+private let ensure_dependency_checkout(
+    dependency: DepConfig,
+    requires_dir: String,
+): Result[String] = {
+    let target = requires_dir.to_path().join(dependency.key).normalize().to_string();
+    if path_exists(target.to_path()) then {
+        checkout_is_clean(target, dependency.key) or return;
+        let origin = dependency_git_output(
+            ["-C", target, "remote", "get-url", "origin"],
+        ) or let error in {
+            return Result[String].Error(
+                "dependency '\(dependency.key)' is not a git checkout: \(error.message())",
+            );
+        };
+        if origin != dependency.source then {
+            return Result[String].Error(
+                "dependency '\(dependency.key)' checkout source is '\(origin)', expected '\(dependency.source)'; remove .requires/\(dependency.key) and run 'koral get' again",
+            );
+        };
+        return Result[String].Ok(target);
     };
 
-    if dep.version.is_empty() then {
-        return true;
+    status_msg("Fetching", "\(dependency.key) from \(dependency.source)");
+    let _ = dependency_git_output(
+        ["clone", dependency.source, target],
+    ) or let error in {
+        return Result[String].Error(
+            "git clone failed for \(dependency.key): \(error.message())",
+        );
     };
+    return Result[String].Ok(target);
+};
 
-    return run_git_command(
-        dep_key,
-        "checkout \(dep.version)",
-        Command.new("git").arg("-C").arg(target).arg("checkout").arg(dep.version),
+private let checkout_revision(
+    dependency: DepConfig,
+    target: String,
+    revision: String,
+): Result[Void] = {
+    checkout_is_clean(target, dependency.key) or return;
+    when dependency_git_output(
+        ["-C", target, "checkout", "--force", "--detach", revision],
+    ) in {
+        .Ok(_) then return Result[Void].Ok({}),
+        .Error(_) then {},
+    };
+    let _ = dependency_git_output(
+        ["-C", target, "fetch", "--tags", "--force", "origin", revision],
+    ) or let error in {
+        return Result[Void].Error(
+            "git fetch failed for locked dependency \(dependency.key): \(error.message())",
+        );
+    };
+    let _ = dependency_git_output(
+        ["-C", target, "checkout", "--force", "--detach", revision],
+    ) or let error in {
+        return Result[Void].Error(
+            "git checkout failed for locked dependency \(dependency.key): \(error.message())",
+        );
+    };
+    return Result[Void].Ok({});
+};
+
+private let checkout_latest_matching_tag(
+    dependency: DepConfig,
+    target: String,
+): Result[String] = {
+    let _ = dependency_git_output(
+        ["-C", target, "fetch", "--tags", "--force", "--prune", "origin"],
+    ) or let error in {
+        return Result[String].Error(
+            "git fetch failed for \(dependency.key): \(error.message())",
+        );
+    };
+    let tags = dependency_git_output(["-C", target, "tag", "--list"]) or return;
+    let selection = choose_dependency_tag(tags, dependency.version) or return;
+    checkout_is_clean(target, dependency.key) or return;
+    let _ = dependency_git_output(
+        ["-C", target, "checkout", "--force", "--detach", selection.first],
+    ) or let error in {
+        return Result[String].Error(
+            "git checkout failed for \(dependency.key): \(error.message())",
+        );
+    };
+    return Result[String].Ok(selection.second);
+};
+
+private let fetch_dependency(
+    dependency: DepConfig,
+    requires_dir: String,
+    existing: Option[LockedDependency],
+    update: Bool,
+): Result[LockedDependency] = {
+    let target = ensure_dependency_checkout(dependency, requires_dir) or return;
+    let mutable selected_version = "";
+    when existing in {
+        .Some(record) then {
+            if not update
+                and record.source == dependency.source
+                and record.constraint == dependency.version then {
+                checkout_revision(dependency, target, record.revision) or return;
+                selected_version = record.version;
+            } else {
+                selected_version = checkout_latest_matching_tag(
+                    dependency,
+                    target,
+                ) or return;
+            };
+        },
+        .None() then {
+            selected_version = checkout_latest_matching_tag(
+                dependency,
+                target,
+            ) or return;
+        },
+    };
+    let manifest = load_config(target) or let error in {
+        return Result[LockedDependency].Error(
+            "dependency '\(dependency.key)' has no valid manifest: \(error.message())",
+        );
+    };
+    if manifest.package != dependency.key then {
+        return Result[LockedDependency].Error(
+            "dependency '\(dependency.key)' resolved to package '\(manifest.package)'",
+        );
+    };
+    let constraint_matches = dependency_version_satisfies(
+        manifest.version,
+        dependency.version,
+    ) or return;
+    if not constraint_matches then {
+        return Result[LockedDependency].Error(
+            "dependency '\(dependency.key)' package version '\(manifest.version)' violates '\(dependency.version)'",
+        );
+    };
+    let tag_matches = dependency_version_satisfies(
+        manifest.version,
+        "=" + selected_version,
+    ) or return;
+    if not tag_matches then {
+        return Result[LockedDependency].Error(
+            "dependency '\(dependency.key)' tag resolves to '\(selected_version)' but its manifest declares '\(manifest.version)'",
+        );
+    };
+    let revision = dependency_git_output(
+        ["-C", target, "rev-parse", "HEAD"],
+    ) or return;
+    return Result[LockedDependency].Ok(
+        LockedDependency(
+            dependency.key,
+            dependency.source,
+            dependency.version,
+            manifest.version,
+            revision,
+        ),
     );
 };
 
-/// Download project dependencies
-/// koral get [package-name]
+private type PendingFetch(
+    protected dependency: DepConfig,
+    protected owner_dir: String,
+    protected force_update: Bool,
+);
+
+private let resolved_path_dependency(
+    pending: PendingFetch,
+): Result[ProjectConfig] = {
+    let dependency = pending.dependency;
+    if not dependency.source.starts_with("path:") then {
+        return Result[ProjectConfig].Error(
+            "internal dependency resolver error: expected path source",
+        );
+    };
+    let relative = dependency.source.trim_prefix("path:");
+    if relative.is_empty() then {
+        return Result[ProjectConfig].Error(
+            "dependency '\(dependency.key)' has an empty path source",
+        );
+    };
+    let directory = pending.owner_dir.to_path().join(relative).normalize().to_string();
+    let config = load_config(directory) or return;
+    if config.package != dependency.key then {
+        return Result[ProjectConfig].Error(
+            "dependency '\(dependency.key)' resolved to package '\(config.package)'",
+        );
+    };
+    let matches = dependency_version_satisfies(
+        config.version,
+        dependency.version,
+    ) or return;
+    if not matches then {
+        return Result[ProjectConfig].Error(
+            "dependency '\(dependency.key)' version '\(config.version)' does not satisfy '\(dependency.version)'",
+        );
+    };
+    return Result[ProjectConfig].Ok(config);
+};
+
+/// Download project dependencies and atomically publish their exact revisions.
+/// A matching koral.lock entry is authoritative; `--update` is the only path
+/// that re-runs semver selection for an already locked dependency.
 public let cmd_get(args: List[String], flags: Dict[String, String]): Int = {
     let config = load_config(".") or let e in {
         error_msg(e.message());
         return 1;
     };
-
     if not find_git() then {
         error_msg("git not found. Install git to use 'koral get'");
         return 1;
@@ -88,28 +245,125 @@ public let cmd_get(args: List[String], flags: Dict[String, String]): Int = {
         return 1;
     };
 
-    let mutable had_error = false;
+    let mutable previous = Dict[String, LockedDependency].new();
+    when load_dependency_lock(".") in {
+        .Ok(existing) then when existing in {
+            .Some(lock) then {
+                for entry in lock.dependencies then {
+                    previous.insert(entry.first, entry.second);
+                };
+            },
+            .None() then {},
+        },
+        .Error(error) then {
+            error_msg(error.message());
+            return 1;
+        },
+    };
 
-    if args.count() > 0 then {
-        // Download only specified dependencies
-        for name in args then {
-            let dep = config.dependencies.get(name) or else {
-                error_msg("dependency '\(name)' not found in the project manifest");
-                had_error = true;
-                continue;
-            };
-            if not fetch_dependency(name, dep, requires_dir) then {
-                had_error = true;
-            };
+    let update = flags.contains_key("--update");
+    let mutable pending = List[PendingFetch].new();
+    if args.is_empty() then {
+        for entry in config.dependencies then {
+            pending.push(PendingFetch(entry.second, ".", update));
         };
     } else {
-        // Download all dependencies
+        for name in args then {
+            if config.dependencies.get(name) is .None() then {
+                error_msg("dependency '\(name)' not found in the project manifest");
+                return 1;
+            };
+        };
+        // Process explicitly selected roots first so --update also reaches
+        // their transitive closure before the same key can be visited through
+        // another root.
         for entry in config.dependencies then {
-            if not fetch_dependency(entry.first, entry.second, requires_dir) then {
-                had_error = true;
+            if args.contains(entry.first) then {
+                pending.push(PendingFetch(entry.second, ".", update));
+            };
+        };
+        for entry in config.dependencies then {
+            if not args.contains(entry.first) then {
+                pending.push(PendingFetch(entry.second, ".", false));
             };
         };
     };
 
-    return if had_error then 1 else 0;
+    let mutable seen_specs = Dict[String, String].new();
+    let mutable resolved = Dict[String, LockedDependency].new();
+    let mutable cursor = 0;
+    while cursor < pending.count() then {
+        let item = pending[cursor];
+        cursor += 1;
+        let dependency = item.dependency;
+        let mutable spec = dependency.source + "\n" + dependency.version + "\n";
+        if dependency.source.starts_with("path:") then {
+            spec = spec + item.owner_dir;
+        };
+        when seen_specs.get(dependency.key) in {
+            .Some(existing_spec) then {
+                if existing_spec != spec then {
+                    error_msg(
+                        "dependency '\(dependency.key)' resolves with conflicting sources or constraints",
+                    );
+                    return 1;
+                };
+                continue;
+            },
+            .None() then seen_specs.insert(dependency.key, spec),
+        };
+
+        if dependency.source.starts_with("path:") then {
+            let path_config = resolved_path_dependency(item) or let error in {
+                error_msg(error.message());
+                return 1;
+            };
+            let path_dir = item.owner_dir.to_path()
+                .join(dependency.source.trim_prefix("path:"))
+                .normalize()
+                .to_string();
+            for entry in path_config.dependencies then {
+                pending.push(PendingFetch(entry.second, path_dir, item.force_update));
+            };
+            continue;
+        };
+
+        let existing = previous.get(dependency.key);
+        let resolved_dependency = fetch_dependency(
+            dependency,
+            requires_dir,
+            existing,
+            item.force_update,
+        ) or let error in {
+            error_msg(error.message());
+            return 1;
+        };
+        resolved.insert(dependency.key, resolved_dependency);
+        let child_dir = cmd_get_fetched_dependency_dir(".", dependency.key);
+        let child_config = load_config(child_dir) or let error in {
+            error_msg(
+                "cannot inspect fetched dependency '\(dependency.key)': \(error.message())",
+            );
+            return 1;
+        };
+        for entry in child_config.dependencies then {
+            pending.push(PendingFetch(entry.second, child_dir, item.force_update));
+        };
+    };
+
+    let mutable final_dependencies = Dict[String, LockedDependency].new();
+    for entry in resolved then {
+        final_dependencies.insert(entry.first, entry.second);
+    };
+    write_dependency_lock(".", DependencyLock(final_dependencies)) or let error in {
+        error_msg(error.message());
+        return 1;
+    };
+    status_msg("Resolved", "dependencies into koral.lock");
+    return 0;
 };
+
+private let cmd_get_fetched_dependency_dir(
+    project_dir: String,
+    dep_key: String,
+): String = project_dir.to_path().join(".requires").join(dep_key).normalize().to_string();
