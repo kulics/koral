@@ -167,6 +167,11 @@ safe `sendable mutable` 的 mutable 字段。跨对象或跨多个独立访问�
    死锁不承诺（见「风险与未决」）；方法体不是整段临界区。
 5. **全局 `let mutable` 与字段同规则**：标量槽原子读写、引用/多字长短锁、RHS 锁外、
    旧值解锁后放；不可变 `let` 全局直接读。
+6. **显式锁慢路径会 park，不会持续 yield 空转**：单线程与短冲突先走
+   原子 state CAS + 有界 CPU relax；冲突越过窗口后注册到按锁地址分桶的
+   runtime wait queue 并 park。等待超过 1ms 的队首可直接 hand-off；未 park
+   的重入只增加 depth。慢路径不在对象 payload 中分配资源，因此 lock
+   layout 与析构合同不变。
 
 ### 同步语义五级分层（L1–L5）
 

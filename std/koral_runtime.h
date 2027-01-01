@@ -186,11 +186,16 @@ struct __koral_Lock {
     uint32_t reserved;
 };
 
-// Reentrant object lock used by the explicit `locked ... as name in ...`
-// expression. It records the virtual-thread entity plus recursion depth.
+// Reentrant object lock used by `locked ... as name in { ... }`. The
+// uncontended path uses one state CAS to acquire and a waiter-bit-preserving
+// atomic RMW to release; contention parks through the runtime wait-queue
+// machinery so a long user critical section does not burn carrier time
+// spinning. Bits in `held`: bit 0 is locked, bit 1 says at least one waiter is
+// queued for this object. The owner and depth stay payload-local, while the
+// slow-path queue is striped by lock address in the runtime.
 struct __koral_ReentrantLock {
     _Atomic uint32_t held;
-    uint64_t owner;
+    _Atomic uint64_t owner;
     uint32_t depth;
 };
 

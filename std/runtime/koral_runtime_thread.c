@@ -1445,54 +1445,74 @@ void __koral_lock_release(struct __koral_Lock* lock) {
     atomic_store_explicit(&lock->held, 0, memory_order_release);
 }
 
+enum {
+    KORAL_REENTRANT_LOCK_HELD = 1,
+    KORAL_REENTRANT_LOCK_WAITERS = 2,
+};
+
+static void __koral_reentrant_lock_acquire_slow(
+    struct __koral_ReentrantLock* lock, uint64_t tid);
+static void __koral_reentrant_lock_release_slow(
+    struct __koral_ReentrantLock* lock, int lock_bit_was_cleared);
+
+static inline void __koral_reentrant_lock_own(
+    struct __koral_ReentrantLock* lock, uint64_t tid) {
+    atomic_store_explicit(&lock->owner, tid, memory_order_release);
+    lock->depth = 1;
+}
+
 void __koral_reentrant_lock_init(struct __koral_ReentrantLock* lock) {
     atomic_store_explicit(&lock->held, 0, memory_order_relaxed);
-    lock->owner = 0;
+    atomic_store_explicit(&lock->owner, 0, memory_order_relaxed);
     lock->depth = 0;
 }
 
 void __koral_reentrant_lock_acquire(struct __koral_ReentrantLock* lock) {
     uint64_t tid = __koral_thread_current_id();
-    if (atomic_load_explicit(&lock->held, memory_order_acquire) == 1 &&
-        lock->owner == tid) {
+    uint32_t state =
+        atomic_load_explicit(&lock->held, memory_order_acquire);
+    if ((state & KORAL_REENTRANT_LOCK_HELD) != 0 &&
+        atomic_load_explicit(&lock->owner, memory_order_acquire) == tid) {
         lock->depth++;
         return;
     }
-    for (;;) {
-        uint32_t expected = 0;
-        if (atomic_compare_exchange_weak_explicit(&lock->held, &expected, 1,
-                memory_order_acquire, memory_order_relaxed)) {
-            lock->owner = tid;
-            lock->depth = 1;
+    if ((state & KORAL_REENTRANT_LOCK_HELD) == 0) {
+        uint32_t expected = state;
+        if (atomic_compare_exchange_strong_explicit(
+                &lock->held, &expected,
+                state | KORAL_REENTRANT_LOCK_HELD,
+                memory_order_acq_rel, memory_order_acquire)) {
+            __koral_reentrant_lock_own(lock, tid);
             return;
         }
-        for (int spin = 0; spin < 64; spin++) {
+    }
+    for (int spin = 0; spin < 64; spin++) {
 #if defined(__aarch64__) || defined(_M_ARM64)
-            __asm__ volatile("yield" ::: "memory");
+        __asm__ volatile("yield" ::: "memory");
 #else
-            __asm__ volatile("pause" ::: "memory");
+        __asm__ volatile("pause" ::: "memory");
 #endif
-            if (atomic_load_explicit(&lock->held, memory_order_acquire) == 1 &&
-                lock->owner == tid) {
-                lock->depth++;
-                return;
-            }
-            expected = 0;
-            if (atomic_compare_exchange_weak_explicit(&lock->held, &expected, 1,
-                    memory_order_acquire, memory_order_relaxed)) {
-                lock->owner = tid;
-                lock->depth = 1;
+        state = atomic_load_explicit(&lock->held, memory_order_relaxed);
+        if ((state & KORAL_REENTRANT_LOCK_HELD) == 0) {
+            uint32_t expected = state;
+            if (atomic_compare_exchange_strong_explicit(
+                    &lock->held, &expected,
+                    state | KORAL_REENTRANT_LOCK_HELD,
+                    memory_order_acq_rel, memory_order_acquire)) {
+                __koral_reentrant_lock_own(lock, tid);
                 return;
             }
         }
-        __koral_thread_yield();
     }
+    __koral_reentrant_lock_acquire_slow(lock, tid);
 }
 
 void __koral_reentrant_lock_release(struct __koral_ReentrantLock* lock) {
     uint64_t tid = __koral_thread_current_id();
-    if (atomic_load_explicit(&lock->held, memory_order_acquire) != 1 ||
-        lock->owner != tid ||
+    uint32_t state =
+        atomic_load_explicit(&lock->held, memory_order_acquire);
+    if ((state & KORAL_REENTRANT_LOCK_HELD) == 0 ||
+        atomic_load_explicit(&lock->owner, memory_order_acquire) != tid ||
         lock->depth == 0) {
         return;
     }
@@ -1500,9 +1520,22 @@ void __koral_reentrant_lock_release(struct __koral_ReentrantLock* lock) {
         lock->depth--;
         return;
     }
-    lock->owner = 0;
     lock->depth = 0;
-    atomic_store_explicit(&lock->held, 0, memory_order_release);
+    atomic_store_explicit(&lock->owner, 0, memory_order_relaxed);
+    if (state == KORAL_REENTRANT_LOCK_HELD) {
+        uint32_t previous = atomic_fetch_and_explicit(
+            &lock->held,
+            ~((uint32_t)KORAL_REENTRANT_LOCK_HELD),
+            memory_order_release);
+        if (previous == KORAL_REENTRANT_LOCK_HELD) {
+            return;
+        }
+        if ((previous & KORAL_REENTRANT_LOCK_WAITERS) != 0) {
+            __koral_reentrant_lock_release_slow(lock, 1);
+        }
+        return;
+    }
+    __koral_reentrant_lock_release_slow(lock, 0);
 }
 
 // Koral-FFI face for std/sync's SpinLock (issue 8): same lock, int32*-shaped
@@ -3024,6 +3057,230 @@ static int __koral_wq_remove(KoralWQueue* q, __koral_Waiter* w) {
         cur = cur->next;
     }
     return 0;
+}
+
+enum {
+    KORAL_REENTRANT_WAIT_BUCKETS = 64,
+    KORAL_REENTRANT_STARVE_MS = 1,
+};
+
+typedef struct KoralReentrantWaitNode {
+    struct KoralReentrantWaitNode* next;
+    struct __koral_ReentrantLock* lock;
+    __koral_Waiter* waiter;
+} KoralReentrantWaitNode;
+
+typedef struct {
+    KoralReentrantWaitNode* head;
+    KoralReentrantWaitNode* tail;
+    struct __koral_Lock qlock;
+} KoralReentrantWaitBucket;
+
+static KoralReentrantWaitBucket
+    g_reentrant_wait_buckets[KORAL_REENTRANT_WAIT_BUCKETS];
+
+static KoralReentrantWaitBucket* __koral_reentrant_wait_bucket(
+    struct __koral_ReentrantLock* lock) {
+    uintptr_t key = (uintptr_t)lock;
+    key >>= 3;
+    key ^= key >> 17;
+    key *= (uintptr_t)0x9e3779b97f4a7c15ull;
+    return &g_reentrant_wait_buckets[
+        key & (KORAL_REENTRANT_WAIT_BUCKETS - 1)];
+}
+
+static void __koral_reentrant_wait_push(
+    KoralReentrantWaitBucket* bucket, KoralReentrantWaitNode* node) {
+    node->next = NULL;
+    if (bucket->tail != NULL) {
+        bucket->tail->next = node;
+    } else {
+        bucket->head = node;
+    }
+    bucket->tail = node;
+}
+
+static KoralReentrantWaitNode* __koral_reentrant_wait_pop(
+    KoralReentrantWaitBucket* bucket,
+    struct __koral_ReentrantLock* lock) {
+    KoralReentrantWaitNode* previous = NULL;
+    KoralReentrantWaitNode* node = bucket->head;
+    while (node != NULL) {
+        if (node->lock == lock) {
+            if (previous != NULL) {
+                previous->next = node->next;
+            } else {
+                bucket->head = node->next;
+            }
+            if (bucket->tail == node) {
+                bucket->tail = previous;
+            }
+            node->next = NULL;
+            return node;
+        }
+        previous = node;
+        node = node->next;
+    }
+    return NULL;
+}
+
+static int __koral_reentrant_wait_has(
+    KoralReentrantWaitBucket* bucket,
+    struct __koral_ReentrantLock* lock) {
+    for (KoralReentrantWaitNode* node = bucket->head;
+         node != NULL; node = node->next) {
+        if (node->lock == lock) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void __koral_reentrant_lock_acquire_slow(
+    struct __koral_ReentrantLock* lock, uint64_t tid) {
+    __koral_VtCtx* self = __koral_vt_ensure_bound();
+    __koral_Waiter* waiter = __koral_waiter_new(self, 0);
+    waiter->cancellable = 0;
+    KoralReentrantWaitNode node = {
+        .next = NULL,
+        .lock = lock,
+        .waiter = waiter,
+    };
+    int queued = 0;
+
+    for (;;) {
+        uint32_t state =
+            atomic_load_explicit(&lock->held, memory_order_acquire);
+        if ((state & KORAL_REENTRANT_LOCK_HELD) == 0) {
+            uint32_t expected = state;
+            if (atomic_compare_exchange_strong_explicit(
+                    &lock->held, &expected,
+                    state | KORAL_REENTRANT_LOCK_HELD,
+                    memory_order_acq_rel, memory_order_acquire)) {
+                __koral_reentrant_lock_own(lock, tid);
+                __koral_waiter_unref(waiter);
+                return;
+            }
+            continue;
+        }
+        if (atomic_load_explicit(&lock->owner, memory_order_acquire) == tid) {
+            lock->depth++;
+            __koral_waiter_unref(waiter);
+            return;
+        }
+        if (!queued) {
+            KoralReentrantWaitBucket* bucket =
+                __koral_reentrant_wait_bucket(lock);
+            __koral_lock_acquire(&bucket->qlock);
+            state = atomic_load_explicit(&lock->held, memory_order_acquire);
+            if ((state & KORAL_REENTRANT_LOCK_HELD) == 0) {
+                __koral_lock_release(&bucket->qlock);
+                continue;
+            }
+            if ((state & KORAL_REENTRANT_LOCK_WAITERS) == 0) {
+                uint32_t expected = state;
+                if (!atomic_compare_exchange_strong_explicit(
+                        &lock->held, &expected,
+                        state | KORAL_REENTRANT_LOCK_WAITERS,
+                        memory_order_release, memory_order_relaxed)) {
+                    __koral_lock_release(&bucket->qlock);
+                    continue;
+                }
+            }
+            __koral_reentrant_wait_push(bucket, &node);
+            queued = 1;
+            __koral_lock_release(&bucket->qlock);
+        }
+
+        __koral_waiter_wait_claimed(waiter);
+        uint32_t outcome =
+            __atomic_load_n(&waiter->outcome, __ATOMIC_ACQUIRE);
+        queued = 0;
+        if (outcome == 1) {
+            __koral_reentrant_lock_own(lock, tid);
+            __koral_waiter_unref(waiter);
+            return;
+        }
+
+        __koral_waiter_unref(waiter);
+        waiter = __koral_waiter_new(self, 0);
+        waiter->cancellable = 0;
+        node.waiter = waiter;
+        node.next = NULL;
+    }
+}
+
+static void __koral_reentrant_lock_release_slow(
+    struct __koral_ReentrantLock* lock, int lock_bit_was_cleared) {
+    KoralReentrantWaitBucket* bucket =
+        __koral_reentrant_wait_bucket(lock);
+    __koral_lock_acquire(&bucket->qlock);
+    KoralReentrantWaitNode* node =
+        __koral_reentrant_wait_pop(bucket, lock);
+    int has_more = __koral_reentrant_wait_has(bucket, lock);
+    if (node == NULL) {
+        if (lock_bit_was_cleared) {
+            for (;;) {
+                uint32_t current =
+                    atomic_load_explicit(&lock->held, memory_order_relaxed);
+                uint32_t desired =
+                    current & ~((uint32_t)KORAL_REENTRANT_LOCK_WAITERS);
+                if (atomic_compare_exchange_strong_explicit(
+                        &lock->held, &current, desired,
+                        memory_order_release, memory_order_relaxed)) {
+                    break;
+                }
+            }
+        } else {
+            atomic_store_explicit(&lock->held, 0, memory_order_release);
+        }
+        __koral_lock_release(&bucket->qlock);
+        return;
+    }
+
+    uint64_t now = __koral_now_ms();
+    int handoff =
+        now - node->waiter->enqueued_ms >= KORAL_REENTRANT_STARVE_MS;
+    if (lock_bit_was_cleared) {
+        for (;;) {
+            uint32_t current =
+                atomic_load_explicit(&lock->held, memory_order_acquire);
+            int holder_exists =
+                (current & KORAL_REENTRANT_LOCK_HELD) != 0;
+            uint32_t next_state = 0;
+            if (holder_exists) {
+                next_state |= KORAL_REENTRANT_LOCK_HELD;
+                handoff = 0;
+            } else if (handoff) {
+                next_state |= KORAL_REENTRANT_LOCK_HELD;
+            }
+            if (has_more) {
+                next_state |= KORAL_REENTRANT_LOCK_WAITERS;
+            }
+            uint32_t expected = current;
+            if (atomic_compare_exchange_strong_explicit(
+                    &lock->held, &expected, next_state,
+                    memory_order_acq_rel, memory_order_acquire)) {
+                break;
+            }
+        }
+    } else {
+        uint32_t next_state = has_more
+                                  ? KORAL_REENTRANT_LOCK_WAITERS
+                                  : 0;
+        if (handoff) {
+            next_state |= KORAL_REENTRANT_LOCK_HELD;
+        }
+        atomic_store_explicit(
+            &lock->held, next_state, memory_order_release);
+    }
+    __koral_lock_release(&bucket->qlock);
+
+    __koral_Waiter* waiter = node->waiter;
+    __koral_VtCtx* vt = waiter->vt;
+    if (__koral_waiter_claim_locked(waiter, handoff ? 1u : 3u)) {
+        __koral_vt_unpark(vt);
+    }
 }
 
 typedef struct {

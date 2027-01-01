@@ -2238,6 +2238,8 @@ locked c as name in {
 - 在匹配锁作用域之外读取/写入 mutable 字段会被拒绝；非 `mutable` 字段不受此限制。
 - 取锁对象的 mutable 字段地址仍被拒绝，裸指针不能绕开锁协议。
 - 同一对象的嵌套锁可重入；锁块不提供条件变量，等待唤醒使用 `MutexCondvar`、`Channel` 等独立原语。
+- 显式锁使用自适应协作慢路径：短冲突只做有限次 CPU relax，持续竞争会把虚拟线程登记到等待队列并 park，
+  不会反复 yield 空转。
 - `return`、`break`、`continue` 离开 body 时会在作用域退出前释放锁。
 - 在显式锁 body 内，`name.f += e` 的读改写由该锁包住，对该对象具有原子性；
   跨多个对象或多个独立操作使用 `AtomicCell.update_and_get` / `Mutex`。

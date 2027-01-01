@@ -2342,8 +2342,10 @@ refused, as the pointer would escape the lock protocol.
 The lock is reentrant for the same object and the same thread: nested
 `locked name as inner in { ... }` blocks are allowed. The body does not provide
 condition variables; waiting/waking uses `MutexCondvar`, `Channel`, or another
-sync primitive. Return/break/continue paths release explicit locks before
-leaving the body scope.
+sync primitive. The lock uses an adaptive cooperative slow path: a bounded
+CPU spin handles short handoffs, and sustained contention queues and parks the
+virtual thread instead of repeatedly yielding. Return/break/continue paths
+release explicit locks before leaving the body scope.
 `op=` is compound assignment. Inside `locked c as name in { ... }`, the explicit
 lock encloses the read-modify-write pair for `name.f`, so that object operation
 is atomic relative to other threads. Across objects or across separate operations,
