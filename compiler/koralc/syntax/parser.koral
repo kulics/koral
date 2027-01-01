@@ -1794,7 +1794,7 @@ given CstParser {
     //   `a and (b or else c)`                   -- fine, and means that
     //   `(a and b) or else c`                   -- fine, and means something else
     //   `a and b or else c`                     -- refused: it means neither
-    //   `opt and let v in v == 1 and false`    -- the logical chain is the body
+    //   `opt and let v in { v == 1 and false }` -- logical inside the block
     //
     // So the operand is parsed first, and the operator that follows it decides
     // which chain continues. Both chains stop at the other layer's operators
@@ -1856,22 +1856,22 @@ given CstParser {
             let base = CstExpr.FlowReceiver();
             let chain = self.parse_postfix_suffixes(base) or return;
             // The chain is postfix-only: computing on the unwrapped value
-            // takes the `and let name in ...` binder. A binary operator here means
+            // takes the `and let name in { ... }` binder. A binary operator here means
             // the reader tried to compute through the sugar.
             if self.chain_binary_continuation() then {
                 return .Error(
-                    "Parse error: 'and then' chain is postfix-only -- compute on the value with 'and let name in ...'",
+                    "Parse error: 'and then' chain is postfix-only -- compute on the value with 'and let name in { ... }'",
                 );
             };
             return .Ok(.FlowChain(chain));
         };
         if self.check(.KwAs()) then {
             return .Error(
-                "Parse error: 'and then as' is not a flow form; use 'and let name in body'",
+                "Parse error: 'and then as' is not a flow form; use 'and let name in { body }'",
             );
         };
         return .Error(
-            "Parse error: 'and then' takes a '.member()' chain; use 'and let name in body' to bind the payload",
+            "Parse error: 'and then' takes a '.member()' chain; use 'and let name in { body }' to bind the payload",
         );
     };
 
@@ -1879,21 +1879,24 @@ given CstParser {
     private parse_or_else_operand(self): Result[CstExpr] = {
         if self.check(.KwAs()) then {
             return .Error(
-                "Parse error: 'or else as' is not a flow form; use 'or let name in body'",
+                "Parse error: 'or else as' is not a flow form; use 'or let name in { body }'",
             );
         };
         return self.parse_not();
     };
 
     // The enclosing link owns the `let` token. Parse the remaining binding
-    // tail here; its body is a complete expression like a lambda body.
+    // tail here; its body must be an explicit block.
     private parse_flow_bind(self): Result[CstExpr] = {
         let name = self.expect_ident("flow binding name") or return;
         if not self.check(.KwIn()) then {
             return .Error(self.expected_error("'in' after flow binding name"));
         };
         let in_kw = self.eat();
-        let body = self.parse_expr_node() or return;
+        if not self.check(.LBrace()) then {
+            return .Error("Parse error: Expected '{' after flow binding 'in'");
+        };
+        let body = self.parse_block_expr() or return;
         return .Ok(.FlowBind(name, in_kw, body));
     };
 
@@ -2829,11 +2832,10 @@ given CstParser {
             return .Error("Parse error: Expected 'in' in locked expression");
         };
         let in_kw = self.eat();
-        let body = if self.check(.LBrace()) then {
-            self.parse_block_expr() or return
-        } else {
-            self.parse_expr() or return
+        if not self.check(.LBrace()) then {
+            return .Error("Parse error: Expected '{' after 'in' in locked expression");
         };
+        let body = self.parse_block_expr() or return;
         return .Ok(.LockedBlock(locked_kw, subject, as_kw, name, in_kw, body));
     };
 

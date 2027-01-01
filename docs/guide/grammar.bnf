@@ -482,8 +482,8 @@
 //   `a and (b or else c)`                   -- fine, and means that
 //   `(a and b) or else c`                   -- fine, and means something else
 //   `a and b or else c`                     -- refused: it means neither
-//   `opt and let v in v == 1 and false` -- valid: the logical chain is the
-//                                             binder's complete body
+//   `opt and let v in { v == 1 and false }` -- valid: the logical chain is
+//                                             explicitly inside the block
 //
 // The two layers are defined under "Binary Expressions" below.
 
@@ -558,38 +558,38 @@
                  | <logical-tail>
 
 // Flow tail. Successful-flow links bind tightest, then failure links chain
-// left to right. `and let` and `or let` own a complete-expression body, just
-// like a lambda body. `f() and let v in g(v) or else h()` therefore groups as
-// `f() and let v in (g(v) or else h())`. To continue the outer flow, close it
-// explicitly: `(f() and let v in g(v)) or else h()`.
+// left to right. `and let` and `or let` own an explicit block body, which can
+// contain any expression. `f() and let v in { g(v) or else h() }` keeps the
+// fallback inside the binder. For an outer fallback, close the block and the
+// completed flow first: `(f() and let v in { g(v) }) or else h()`.
 // `or return` is a postfix link (early return, no operand); bare `or else`
 // takes a <flow-operand>, which may itself carry an `and then` short chain:
 // `x or else y and then .f()` is `x or else (y and then .f())`.
 <flow-tail> ::= <successful-flow-link>+ <flow-link>*
               | <flow-link>+
 <successful-flow-link> ::= "and" "then" <flow-receiver-chain>
-                         | "and" "let" <identifier> "in" <expression>
+                         | "and" "let" <identifier> "in" <block-expression>
 // The right operand of `and then` is a leading-dot postfix chain. The dot is the
 // RECEIVER-ELIDED CHAIN -- the receiver is the unwrapped value, so
 // `x and then .f(y)` applies a receiver-elided map to the unwrapped value.
 // The chain result is wrapped exactly once; it is never an implicit member,
 // and `and then` pushes no expected type into the transform. A named map uses
-// the lambda-like `and let v in body` form. There is no plain-expression form.
+// the block-scoped `and let v in { body }` form. There is no plain-expression form.
 <flow-receiver-chain> ::= "." <member-access> <postfix-continuation>*
 <flow-link> ::= "or" "else" <flow-operand>
-              | "or" "let" <identifier> "in" <expression>
+              | "or" "let" <identifier> "in" <block-expression>
               | "or" "return"
 <flow-operand> ::= <layer-operand> <successful-flow-link>*
 // "and then" is a receiver-elided map for Option/Result types
-// "and let" is the named, complete-expression map form
+// "and let" is the named, block-scoped map form
 // Both always wrap the transform result once. A same-family result therefore
 // nests; `Option[Option[T]].flatten()` / `Result[Result[T]].flatten()` removes
 // exactly one explicit layer.
 // "or else" is value coalescing for Option/Result types
-// "or let" names a Result error in a complete-expression failure body
+// "or let" names a Result error in a block-scoped failure body
 // "or return" is early-return propagation for Option/Result types
 //
-// `or let e in body` names the Error payload. It is a Result-only shape:
+// `or let e in { body }` names the Error payload. It is a Result-only shape:
 // `None` has no payload, so the binder form on Option is a semantic error.
 // The default value of a plain `or else` is the LEFT OPERAND'S PAYLOAD TYPE --
 // `x or else d` where `x: Option[T]` makes `d` a `T`.
@@ -839,9 +839,9 @@
 // 指针 -> 整数同样走 `as`：`p as UInt`。数值互转仍是 `Type(expr)`；`x as Int` 反而报
 // `Numeric conversion is written 'Type(expr)', not 'expr as Type'`。
 // NEVER `expr(Type)` -- 旧的后缀写法不再存在。`as` 只有三个用途：
-// import 别名、flow 绑定，以及表达式强转（指针 / trait 目标）。
+// import 别名、locked 的受权名绑定，以及表达式强转（指针 / trait 目标）。
 // given 的 conformance 写 `:`（`given T: Trait`），不走 `as`。
-// 此外 `and let name in body` 里的 `as` 是 flow 绑定，不是强转。
+// `and let name in { body }` 是 flow 绑定，不使用 `as`。
 <type-application> ::= <type> "(" <argument-list> ")"
 
 // 限定调用（组合节点）：消歧义，指定 trait。两套写法，都必须**带着方法调用**，
@@ -976,7 +976,7 @@
 <tail-expression> ::= <expression>
 
 <unsafe-expression> ::= "unsafe" <block-expression>
-<locked-expression> ::= "locked" <postfix-expression> "as" <identifier> "in" (<block-expression> | <expression>)
+<locked-expression> ::= "locked" <postfix-expression> "as" <identifier> "in" <block-expression>
 // Locked expressions acquire a reentrant object lock for the body. The binder
 // name is the only spelling that may access mutable fields inside the body;
 // aliases do not inherit field-write authority. The subject must be a

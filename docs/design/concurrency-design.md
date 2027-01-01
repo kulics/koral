@@ -1,6 +1,6 @@
 # 并发安全：`sendable` 族 · 对象锁 · 跨界检查
 
-> **Status**：Implemented · 2026-11-12 · 对应实现：P1–P6 全部落地（见文内「实施」）——含显式可重入对象锁 `locked <object> as <name> in <body>`、binder-only mutable 字段访问、隐藏短锁移除、同步原语定形（全局量初始化 / `AtomicCell` / `Lazy`，见「同步原语的形状」）与 ARC 优化（参数借用、末次使用移动、借用型绑定成对消除）；2026-11-12 增「同步语义五级分层」（L1–L5 与三条推论）并按它重定同步原语形状（`update_and_get` 同名同义、回调锁外 + 最后写入线程判panic、并发容器自含数据结构、锁外析构、`init_owner` 原子化）
+> **Status**：Implemented · 2026-11-12 · 对应实现：P1–P6 全部落地（见文内「实施」）——含显式可重入对象锁 `locked <object> as <name> in { ... }`、binder-only mutable 字段访问、隐藏短锁移除、同步原语定形（全局量初始化 / `AtomicCell` / `Lazy`，见「同步原语的形状」）与 ARC 优化（参数借用、末次使用移动、借用型绑定成对消除）；2026-11-12 增「同步语义五级分层」（L1–L5 与三条推论）并按它重定同步原语形状（`update_and_get` 同名同义、回调锁外 + 最后写入线程判panic、并发容器自含数据结构、锁外析构、`init_owner` 原子化）
 > **范围**：跨线程共享的类型约束（`sendable` 族）、对象锁语义、跨界检查、全原子 RC、同步语义分层
 > **体裁**：设计文档 —— 记决定与取舍，不记执行过程。
 > **用法**（用户向）见 [`../guide/document.md`](../guide/document.md) §Concurrency 与 [`../guide/document-zh.md`](../guide/document-zh.md) §并发（中英镜像）；写法细则以 koralfmt 为准。
@@ -58,7 +58,7 @@ type sendable Shape { Circle(r: Float64), Rect(w: Float64, h: Float64) };
 
 safe `sendable` 承诺**数据竞争自由**：跨线程共享该类型（及其可达的 safe 状态）不产生内存层数据竞争。明确**不**提供：
 
-- **方法级原子性**——方法体默认逐访问同步；**原子性只到显式 `locked ... as name in ...` 块覆盖的范围**，跨块复合操作不具原子性（裁定：不做方法级临界区，只提供显式可重入对象锁块）。需要跨对象或跨多个独立访问原子时，用 `AtomicCell` / `Mutex` 显式声明；
+- **方法级原子性**——方法体默认逐访问同步；**原子性只到显式 `locked ... as name in { ... }` 块覆盖的范围**，跨块复合操作不具原子性（裁定：不做方法级临界区，只提供显式可重入对象锁块）。需要跨对象或跨多个独立访问原子时，用 `AtomicCell` / `Mutex` 显式声明；
 - 一格以上的快照一致性（`if c.a < c.b` 是两次读、两个临界区）；
 - 死锁自由（对象锁嵌套、与 std `Mutex` 混用都可能死锁）；
 - 原子 API 之外的内存序承诺。
@@ -156,11 +156,11 @@ safe `sendable mutable` 的 mutable 字段。跨对象或跨多个独立访问�
 | 写 | 标量字段 | 原子 store |
 | 写 | 引用类型 / 多字长字段 | 短锁内写；**解锁后**释放旧值 |
 
-1. **显式锁块**：`locked <object> as <name> in <body>` 为对象加可重入锁，`<body>` 内只允许用
+1. **显式锁块**：`locked <object> as <name> in { ... }` 为对象加可重入锁，块内只允许用
    精确的 binder 名读取/写入该对象的 mutable 字段。把 binder 传给别名变量不会继承权限：
    `let alias = name` 后 `alias.field` 仍不可写；只有 `name.field` 获得权限。
 2. **锁块外禁止 mutable 字段读写**：safe `sendable mutable` 的 mutable 字段只能在覆盖该对象的
-   `locked ... as name in ...` body 内访问。immutable 字段不受此限制。
+   `locked ... as name in { ... }` body 内访问。immutable 字段不受此限制。
 3. **锁可重入且不提供条件变量**：同一线程对同一对象的嵌套锁可重入；显式锁块不提供 wait/signal
    条件变量，等待与唤醒使用 `MutexCondvar` / `Channel` 等独立原语。
 4. **锁按对象划**；嵌套路径 `a.b.c` 逐对象取放。跨对象锁序由程序员负责，
@@ -180,7 +180,7 @@ safe `sendable mutable` 的 mutable 字段。跨对象或跨多个独立访问�
 | **L2 std 自同步单步** | 单步线性化：一次操作一个原子步骤 | `AtomicCell` 的 `get`/`set`/`swap`/`compare_exchange`、`Concurrent*` 的单步操作 | **只允许元素类型的 `eq` / `hash`**，且实现必须是纯函数（契约，见手册）；**不允许任意回调与析构**（删除/替换/清空一律锁外析构） | **守契约时 Koral 保证不死锁**；`eq`/`hash` 非纯 = 违约 |
 | **L3 无锁回调** | 乐观执行：锁内只取快照、验证、提交；回调在锁外跑 | `AtomicCell.update_and_get`、`ConcurrentDict.update_and_get` | 锁内只有快照/验证/提交三步；**析构在锁外**；回调不持任何锁 | **Koral 保证不因内部回调死锁**；**回调同线程写同一个对象 → panic**（按最后写入线程判定）；正常竞争**无上限重试**，不保证有限次数完成 |
 | **L4 一次性初始化** | 状态机认领唯一一次初始化；初始化器无锁运行 | `Lazy.get`、全局量初始化 | 初始化**不持锁**；等待者只等发布 | **同线程自依赖 → panic**（结果确定）；**跨线程环不检测**（可能死锁，见「跨线程环不检测」） |
-| **L5 显式原语** | 程序员自己的临界区 | `locked ... as name in ...` / `Mutex` / `SharedMutex` / `Semaphore` / `Channel` / `LatchGate` | **任意**——用户代码、回调、析构都可以 | **程序员负责跨对象锁序**；嵌套显式对象锁可重入但不承诺全局死锁自由 |
+| **L5 显式原语** | 程序员自己的临界区 | `locked ... as name in { ... }` / `Mutex` / `SharedMutex` / `Semaphore` / `Channel` / `LatchGate` | **任意**——用户代码、回调、析构都可以 | **程序员负责跨对象锁序**；嵌套显式对象锁可重入但不承诺全局死锁自由 |
 
 **三条推论**（从表里直接掉出来，写新代码先对这三条）：
 
@@ -328,7 +328,7 @@ sendable 类型的析构在**最后句柄死亡的那个线程**执行，析构�
 已全部落地（P1–P6，`compiler/` 与 `bootstrap/` 双编译器同步）：
 
 1. **语义与检查**（P1）：`sendable` 六形态语法 + `Bound.Sendable` 约束位（`compiler/koralc/ast/nodes.koral` 的 `Bound` 枚举挂点）+ 声明/字段校验 + 泛型条件递归 + 派生闭合 + 跨界检查（spawn 签名、全局量、装箱）；sem / mono 双侧。
-2. **锁语义**（P2/P5/Round 4）：对象字段只能在显式 `locked <object> as <name> in <body>` 作用域内读写，锁可重入，不提供条件变量；全局 `let mutable` 保持原子/短锁形态；`AtomicCell` / `Lazy` / 全局量按「同步原语的形状」落地；safe `sendable mutable` 的直接隐藏短锁已移除。
+2. **锁语义**（P2/P5/Round 4）：对象字段只能在显式 `locked <object> as <name> in { ... }` 作用域内读写，锁可重入，不提供条件变量；全局 `let mutable` 保持原子/短锁形态；`AtomicCell` / `Lazy` / 全局量按「同步原语的形状」落地；safe `sendable mutable` 的直接隐藏短锁已移除。
 3. **非原子 RC 分流尝试**（P3）——2026-11-11 因 `unsafe sendable` 聚合可达性不健全收敛回全原子（见「RC 策略」），基准复测随行。
 4. **std 迁移 + 用户文档**（P4）：guide「Memory Model」增并发节（中英镜像）。
 5. **ARC 优化**（P5/P6，koralc 实现侧、时序不可见，Swift 参照保持语义裁判）：受管参数按 **+0 借用**传入、逃逸点才 retain（逃逸分析按「函数实例, 参数槽」，`self` 即参数 0）；**取址不算逃逸的唯一例外是原子内建实参位**：`Ref`/`Pointer` 的产出地址只作为 `__koral_atomic_*` 内建的直接实参（不存内存、不返回、不捕获、不转手任何别的函数或运算对象——物化地址临时的每一次使用都要在该实参位，内联取址同判）时，地址不超出本次调用——借用约定下 self +0 而调用方全程持有对象，指向对象内部的指针在调用期内恒有效，内建也只是在调用内用一次该地址；`AtomicInt.fetch_add` 的 `&self.value` 即此形，不放行则每次原子操作都要为共享句柄付一对 retain/release（8 线程下 fetch_add 反输给锁计数器）。识别按 C 名封闭名单（`__koral_atomic_*` 十六个原语），绝不推广到任意 foreign 调用；其余取址形态一律按逃逸保守判；**末次使用移动**按**判 G**放行——从使用点出发的每条执行路径（含回边）在碰到下一次值读前必经一次定义，同语句多读保守拒绝，覆盖多读局部的最后复制读、跨块汇合点、owned 参数与 `self`，循环形状按「定义截断」放行或拒绝，析构时序零变化；析构可观察性污染覆盖**单态化实例的泛型实参**与**枚举载荷**（`for_loop_drop` 时序钉看住）；**借用投影风险面**：+0 借用读（借用实参/借用接收者/借用 PlaceRead）与取址（`Ref`/`Pointer`）会把指向对象内部的裸引用送出去并活得比 +1 长（`bytes.borrow_ptr()` 的指针活过载荷释放），带任何一处的局部整体禁移；**init_memory 的实参算消费性使用**（契约即接管 value 的所有权，发射侧 `consume_moved_source` 对可转移形态真会清 init flag）——值源局部同样整体禁移，否则末次移动会与它抢同一个 +1（2026-11-12 细化）；**借用型绑定成对消除**（Swift retain/release pair elimination 同形）限**非持有源**（借用参数/捕获/链式别名，其 +1 的所有权在函数体之外）：`let b = <非持有源>` 的全部使用都不消费时 b 即别名，绑定不 retain、作用域尾不 release；tracked 局部源的 +1 可能死在作用域尾/循环重定义的写协议里，需源生死点可达性分析，留作后续。用户 `Drop` 类型不移动、闭包捕获不作移动源（多发射闭包与 Swift 同判）。运行时 **RC 计数器**（`__koral_rc_stats_*`，包在 `KORAL_RC_STATS` 里——**发布面剔除**，普通构建零痕迹，钉子站用该宏单独编出）把每种形状的收益钉成精确数字（`rc_counter_pin`：别名 0、移动链 0、多读末移恰 1、释放侧逐一相符），verify.sh 另以 "release surface OK" 反钉保证测试面不漏进发布产物。与 Swift 的差别只在析构时序契约这一处，是有意分歧。

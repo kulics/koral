@@ -626,7 +626,7 @@ given Parser {
     //   `a and (b or else c)`                   -- fine, and means that
     //   `(a and b) or else c`                   -- fine, and means something else
     //   `a and b or else c`                     -- refused: it means neither
-    //   `opt and let v in v == 1 and false`    -- the logical chain is the body
+    //   `opt and let v in { v == 1 and false }` -- logical inside the block
     //
     // So the operand is parsed first, and the operator that follows it decides
     // which chain continues. Both chains stop at the other layer's operators
@@ -672,7 +672,7 @@ given Parser {
 
     // The right operand of one `and then` link is a receiver-elided member
     // chain such as `.f(x).g`. Named computation uses the sibling `and let`
-    // form, whose body parses exactly like a lambda body.
+    // form with an explicit block body.
     //
     // A leading dot here is the chain, never an implicit member: `and then` does
     // not push an expected type into the transform, so the implicit-member
@@ -695,7 +695,7 @@ given Parser {
             if extends_chain then {
                 return .Error(
                     self.parser_error_at(
-                        "'and then' chain is postfix-only -- compute on the value with 'and let name in ...'",
+                        "'and then' chain is postfix-only -- compute on the value with 'and let name in { ... }'",
                         self.current(),
                     ),
                 );
@@ -705,14 +705,14 @@ given Parser {
         if t.kind is .KwAs() then {
             return .Error(
                 self.parser_error_at(
-                    "'and then as' is not a flow form; use 'and let name in body'",
+                    "'and then as' is not a flow form; use 'and let name in { body }'",
                     t,
                 ),
             );
         };
         return .Error(
             self.parser_error_at(
-                "'and then' takes a '.member()' chain; use 'and let name in body' to bind the payload",
+                "'and then' takes a '.member()' chain; use 'and let name in { body }' to bind the payload",
                 t,
             ),
         );
@@ -724,7 +724,7 @@ given Parser {
         if self.current().kind is .KwAs() then {
             return .Error(
                 self.parser_error_at(
-                    "'or else as' is not a flow form; use 'or let name in body'",
+                    "'or else as' is not a flow form; use 'or let name in { body }'",
                     self.current(),
                 ),
             );
@@ -732,9 +732,8 @@ given Parser {
         return self.parse_logical_not();
     };
 
-    // `let name in body`. The body is a complete expression, like the body of
-    // a lambda, so logical or flow operators after `in` belong to the binder
-    // body. Parenthesize the completed flow expression to continue outside it.
+    // `let name in { body }`. The block makes the binder's lexical boundary
+    // explicit; logical and flow operators inside it stay inside the binding.
     parse_flow_bind(self): Result[Expr] = {
         let start = self.current();
         when self.current().kind in {
@@ -764,13 +763,19 @@ given Parser {
                 );
             },
         };
-        let body = self.parse_expression() or return;
+        if self.current().kind is not .LBrace() then {
+            return .Error(
+                self.parser_error_at_current(
+                    "Expected '{' after flow binding 'in'",
+                ),
+            );
+        };
+        let body = self.parse_block_expression() or return;
         return .Ok(Expr.FlowBindExpr(name, body, self.span_from_start(start)));
     };
 
-    // `and then` and `and let` bind tightest among flow links. `and let` is
-    // greedy by design: its lambda-like body consumes the rest of the
-    // expression unless a delimiter or parentheses ends it.
+    // `and then` and `and let` bind tightest among flow links. `and let` has an
+    // explicit block body, so its end is visible in the token stream.
     parse_and_then_chain(self, operand: Expr): Result[Expr] = {
         let mutable expr = operand;
 

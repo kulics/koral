@@ -51,7 +51,7 @@ values; `while` and `for` always produce `Void`.
 `tests/compiler-cases/break_across_branch_test.koral`。
 
 **`break` 绑定到最内层的循环。分支不会拦截它。** `if`、`when` 的分支体、`or else` 的默认值、
-`and then` 的变换体，以及作为表达式使用的 `if`，都只是位于 `break` 与它的循环之间，不改变绑定目标。
+`and then` / `and let` 的变换体，以及作为表达式使用的 `if`，都只是位于 `break` 与它的循环之间，不改变绑定目标。
 
 **函数或 lambda 边界会拦截这两个语句**——闭包里的 `break` 或 `continue` 没有可绑定的循环，是错误。
 
@@ -66,9 +66,9 @@ values; `while` and `for` always produce `Void`.
 
 | 写法 | 求值 |
 |---|---|
-| `a and then .member` / `a and let v in b` | 先 `a`。是 `Some`/`Ok` 才求 `b`（解包值经链式接收者或 `let` 绑定进入 `b`）；否则直接传播，`b` 不求值 |
+| `a and then .member` / `a and let v in { b }` | 先 `a`。是 `Some`/`Ok` 才求 `b`（解包值经链式接收者或 `let` 绑定进入 `b`）；否则直接传播，`b` 不求值 |
 | `a or else b` | 先 `a`。是 `None`/`Error` 才求 `b`；否则用 `a` 的值，`b` 不求值 |
-| `a or let e in b` | 先 `a`。是 `Error` 才把错误绑定为 `e` 并求 `b`；否则解包成功值 |
+| `a or let e in { b }` | 先 `a`。是 `Error` 才把错误绑定为 `e` 并求块尾 `b`；否则解包成功值 |
 | `a or return` | 先 `a`。是 `None`/`Error` 就从所在函数返回，后面的都不求值 |
 
 副作用因此只发生在被选中的那一侧。这与主流语言的值兜底算子一致

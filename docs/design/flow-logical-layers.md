@@ -1,6 +1,6 @@
 # 流程层与逻辑层（Flow / Logical Layers）
 
-> **Status**：Implemented · 2026-10-11 · 2026-12-05 `and let` / `or let` 改为完整表达式体
+> **Status**：Implemented · 2026-10-11 · `and let` / `or let` 采用显式块体
 > **范围**：`and then` / `and let` / `or else` / `or let` / `or return` 与 `and` / `or` 的分组规则
 > **体裁**：设计文档 —— 记决定与取舍，不记执行过程。
 
@@ -9,14 +9,14 @@
 `and then`、`and let`、`or else`、`or let`、`or return` 是**流程层**（值流）；`and`、`or` 是**逻辑层**（布尔）。
 两层**不隐式混用**：一个表达式是一条流程链或一条逻辑链，跨层必须加括号。
 短链层内优先级为 `and then` > `or else` / `or return`；`and let` / `or let`
-则拥有与 lambda body 相同的完整表达式体。
+则必须拥有显式块体。
 
 ```
 a and (b or else c)                        合法，语义就是它
 (a and b) or else c                        合法，语义是另一回事
 a and b or else c                          拒绝
-opt and let v in v == 1 and false           合法，逻辑链属于绑定体
-(opt and let v in v > 0) or else false      合法，括号结束绑定体
+opt and let v in { v == 1 and false }       合法，逻辑链属于绑定块
+(opt and let v in { v > 0 }) or else false  合法，块体后可接外层流程
 ```
 
 ## 背景
@@ -47,23 +47,23 @@ opt and let v in v == 1 and false           合法，逻辑链属于绑定体
 层内优先级保持不变：
 
 - **流程层**：短链 `and then` 比 `or else` / `or return` 更紧。
-  `and let` / `or let` 是带完整 body 的绑定结构；它们不应用短操作数截断规则。
-  `f() and let v in g(v) or else h()` 是
-  `f() and let v in (g(v) or else h())`。
-  外层续接必须先结束绑定：`(f() and let v in g(v)) or else h()`。
+  `and let` / `or let` 是带显式块体的绑定结构。块内可以使用完整 flow /
+  逻辑表达式，但块边界即是 binder body 的边界。
+  `f() and let v in { g(v) or else h() }` 把 fallback 留在块内；
+  外层续接写作 `(f() and let v in { g(v) }) or else h()`。
 - **逻辑层**：`and` 比 `or` 更紧。`a or b and c` 是 `a or (b and c)`。
 
 ### 允许
 
 | 写法 | 分组 |
 |---|---|
-| `f() and let v in g(v) or else h()` | `or else` 属于 `and let` 的 body |
-| `(f() and let v in g(v)) or else h()` | `or else` 属于外层流程 |
+| `f() and let v in { g(v) or else h() }` | `or else` 属于 `and let` 的 block body |
+| `(f() and let v in { g(v) }) or else h()` | `or else` 属于外层流程 |
 | `a or b and c` | 逻辑接逻辑 |
 | `a and (b or else c)` | 逻辑，右操作数是括起来的流程 |
 | `(a and b) or else c` | 流程，左操作数是括起来的逻辑 |
-| `opt and let v in v == 1 and false` | 逻辑链整体属于变换体 |
-| `ready and ((opt and let v in v > 0) or else false)` | 逻辑，右操作数是显式结束后的流程 |
+| `opt and let v in { v == 1 and false }` | 逻辑链整体属于变换块 |
+| `ready and ((opt and let v in { v > 0 }) or else false)` | 逻辑，右操作数是已结束绑定块的流程 |
 
 ### 拒绝
 
@@ -93,12 +93,12 @@ opt and let v in v == 1 and false           合法，逻辑链属于绑定体
 
 <flow-expression>    ::= <flow-operand>
                        (("or" "else" <flow-operand>)
-                       | ("or" "let" <identifier> "in" <expression>)
+                       | ("or" "let" <identifier> "in" <block-expression>)
                        | ("or" "return"))*
 <flow-operand>       ::= <layer-operand> <successful-flow-link>*
 <successful-flow-link>
                      ::= "and" "then" <flow-receiver-chain>
-                       | "and" "let" <identifier> "in" <expression>
+                       | "and" "let" <identifier> "in" <block-expression>
 <flow-receiver-chain> ::= "." <member-access> <postfix-continuation>*
 
 <logical-expression>     ::= <logical-and-expression> ("or" <logical-and-expression>)*
@@ -111,8 +111,9 @@ opt and let v in v == 1 and false           合法，逻辑链属于绑定体
 ## 演进
 
 **规则侧**：从「四档一条阶梯 + 允许跨层直连」到「两层 + 跨层要括号」。
-随后（2026-12）把命名式 flow binder 从短操作数改成完整表达式体：
-`and let` / `or let` 不再与短链共享“只吃 layer operand”的边界。
+随后把命名式 flow binder 从短操作数改成显式块体：
+`and let` / `or let` 不再与短链共享“只吃 layer operand”的边界，也不再靠
+括号在单表达式上猜测 binder 的末端；右花括号就是语义边界。
 
 **实现侧**：一度想在原四级阶梯上加事后判定（在 `parse_and` / `parse_or` /
 `parse_option_flow` 里各查一下右操作数）。实际落地是把阶梯换成了**分层链**，两条理由：
@@ -129,11 +130,10 @@ opt and let v in v == 1 and false           合法，逻辑链属于绑定体
 parse_expression  := 操作数 层尾
 层尾              := 流程链 | 逻辑链      // 由首运算符定层
 流程链            := 流程操作数 (("or" "else" 流程操作数) | ("or" "return"))*
-                    // 另有 ("or" "let" 名 "in" 完整表达式)
+                    // 另有 ("or" "let" 名 "in" 块表达式)
 流程操作数        := 操作数 成功续接*
 成功续接          := "and" "then" "." 成员访问 后缀续*
-                    | "and" "let" 名 "in" 完整表达式
-                    // binder body 的范围与 lambda body 同形
+                    | "and" "let" 名 "in" 块表达式
 逻辑链            := 逻辑-and 链 ("or" 逻辑-and 链)*
 逻辑-and 链       := 操作数 ("and" 操作数)*
 操作数            := <not-expression>

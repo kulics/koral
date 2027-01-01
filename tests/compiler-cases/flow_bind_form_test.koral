@@ -6,9 +6,9 @@
 // EXPECT: or return still propagates: 14
 // EXPECT: nested binder shadowing: inner-99
 //
-// `and let v in body` names the flow payload explicitly and owns a complete
-// expression body, like a lambda body. To place `or else` outside the binder,
-// the completed flow expression must be parenthesized.
+// `and let v in { body }` names the flow payload explicitly in a block. To
+// place `or else` outside the binder, the completed flow expression must be
+// parenthesized.
 
 let half(x: Int): Option[Int] = {
     return if x % 2 == 0 then {
@@ -34,15 +34,15 @@ let doubled(x: Int): Result[Int] = {
 let main(): Int = {
     let n: Option[Int] = Option[Int].Some(21);
 
-    print_opt("bind transform: ", n and let v in v * 2);
+    print_opt("bind transform: ", n and let v in { v * 2 });
 
     // A same-kind transform is mapped, so the result is nested. Flatten only
     // where the continuation actually needs the inner payload.
-    print_opt("bind same-kind flatten: ", (n and let v in half(v)).flatten());
+    print_opt("bind same-kind flatten: ", (n and let v in { half(v) }).flatten());
 
     // The binder shadows an outer binding of the same name inside the body only.
     let v: String = "outer";
-    let shadowed = Option[Int].Some(1) and let v in v + 1;
+    let shadowed = Option[Int].Some(1) and let v in { v + 1 };
     print("bind shadows outer: ");
     when shadowed in {
         .Some(w) then println(if w == 2 and v == "outer" then "ok" else "bad"),
@@ -51,13 +51,13 @@ let main(): Int = {
 
     // Parentheses end the binder body: the fallback is outside and skipped.
     print("explicit boundary keeps or else outside: ");
-    println((n and let v in v * 2) or else 10);
+    println((n and let v in { v * 2 }) or else 10);
 
-    // `or let e in` names the Error on a Result. The default must still
+    // `or let e in { ... }` names the Error on a Result. The default must still
     // have the payload's type -- here `String` -- so `e.message()` fits.
     let r: Result[String] = Result[String].Error("boom");
     print("bind names the error: ");
-    println(r or let e in e.message());
+    println(r or let e in { e.message() });
 
     // `or return` is the pure-propagation spelling of the same shape.
     when doubled(7) in {
@@ -70,7 +70,7 @@ let main(): Int = {
 
     // Nested binders shadow: the inner name wins inside the inner body.
     let nested = (Option[Int].Some(1) and let v in {
-        Option[Int].Some(99) and let v in v
+        Option[Int].Some(99) and let v in { v }
     }).flatten();
     print("nested binder shadowing: ");
     when nested in {

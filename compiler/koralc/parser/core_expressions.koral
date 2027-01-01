@@ -691,7 +691,7 @@ given Parser {
         return .Ok(Expr.UnsafeExpr(block, self.span_from_start(start)));
     };
 
-    /// `locked <subject> as <name> in <body>`: acquire the subject's reentrant
+    /// `locked <subject> as <name> in { <body> }`: acquire the subject's reentrant
     /// object lock for the complete body. The binder name is the only spelling
     /// that may access mutable fields of the locked object inside the body.
     parse_locked_expression(self): Result[Expr] = {
@@ -711,11 +711,14 @@ given Parser {
             );
         };
         self.advance();
-        let body = if self.current().kind is .LBrace() then {
-            self.parse_block_expression() or return
-        } else {
-            self.parse_expression_checked("locked expression body") or return
+        if self.current().kind is not .LBrace() then {
+            return .Error(
+                self.parser_error_at_current(
+                    "Expected '{' after 'in' in locked expression",
+                ),
+            );
         };
+        let body = self.parse_block_expression() or return;
         return .Ok(
             Expr.LockedExpr(
                 subject,

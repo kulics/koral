@@ -1033,26 +1033,26 @@ layers, the way comparison binds tighter than `??`/flow operators in Swift. So
 `a == b or else c` groups as `(a == b) or else c`, never `a == (b or else c)`,
 and `opt or else x == y` groups as `opt or else (x == y)`.
 
-- `f() and let v in g(v) or else h()` groups as `f() and let v in (g(v) or else h())`: the binder owns the complete body, just like a lambda.
-- `(f() and let v in g(v)) or else h()` explicitly closes the binder, so `or else` belongs to the outer flow.
+- `f() and let v in { g(v) or else h() }` keeps the fallback inside the binder's explicit block.
+- `(f() and let v in { g(v) }) or else h()` closes the block and completed flow, so `or else` belongs to the outer flow.
 - `a or b and c` groups as `a or (b and c)` — logical with logical, fine.
 - `a and (b or else c)` — fine, and means that.
 - `(a and b) or else c` — fine, and means something else.
 - `a and b or else c` — **refused**. It looks like `(a and b) or else c` and would have parsed as `a and (b or else c)`; neither is what the line reads as, so say which with parentheses.
-- `opt and let v in v == 1 and false` — fine: the logical chain is wholly inside the binder body.
+- `opt and let v in { v == 1 and false }` — fine: the logical chain is wholly inside the binder block.
 
 ```koral
 let opt: Option[Int] = Option[Int].Some(1);
 let ready: Bool = true;
 
-// Close the transform explicitly before applying the outer fallback:
-let inLayer = (opt and let v in v * 2) or else 0;   // 2
+// Close the transform block before applying the outer fallback:
+let inLayer = (opt and let v in { v * 2 }) or else 0;   // 2
 
-// A complete logical expression is the binder body:
-let good = opt and let v in v == 1 and false;   // Some(false)
+// A complete logical expression is the binder block's tail:
+let good = opt and let v in { v == 1 and false };   // Some(false)
 
 // The logical `and` wants a flow result on its right — say so:
-let good2 = ready and ((opt and let v in v > 0) or else false);   // true
+let good2 = ready and ((opt and let v in { v > 0 }) or else false);   // true
 ```
 
 This is the same rule `??` follows in languages that have it: a value-coalescing operator is a clear middle layer and does not chain onto boolean logic without a parenthesis. Note that `(ready and opt)` is not a fix for the mixed form: `and` requires `Bool` on both sides, so a flow result has to be reduced to `Bool` first (as in `good2`) before it can take part in a logical `and`.
@@ -1079,7 +1079,7 @@ let p = Point(trace(9), trace(10));   // [9][10]
 
 // Short-circuit: the right side never runs when the left decides the result.
 let e = traceb(false) and traceb(true);   // [false side] only
-let f = opt_none and let v in trace(v);   // transform skipped
+let f = opt_none and let v in { trace(v) };   // transform skipped
 let g = opt_some or else trace(12);       // default skipped
 ```
 
@@ -1550,9 +1550,9 @@ Koral provides three special operators for working with `Option` and `Result` ty
 There is no implicit name. Two spellings give the transformation access to the unwrapped value, and they differ only in whether it needs a name:
 
 - **Chain** — `and then .member(...)`: the receiver is the unwrapped value. `config and then .window.title` performs a receiver-elided map over `config`, and the result is wrapped exactly once. A leading dot here is always a member of the unwrapped value (never an implicit member construction). The chain is a full postfix run: `.f(x).g`, `.f()[0]`.
-- **Binder** — `and let v in body`: names the unwrapped value for a complete-expression `body`, with the same parsing extent as a lambda body. An `or else` after `in` is part of that body: `x and let v in v * 2 or else 0` is `x and let v in (v * 2 or else 0)`. To make the fallback outer, write `(x and let v in v * 2) or else 0`.
+- **Binder** — `and let v in { body }`: names the unwrapped value in an explicit block. A flow or logical expression inside the braces stays inside that body. `x and let v in { v * 2 or else 0 }` keeps the fallback in the binder; `(x and let v in { v * 2 }) or else 0` makes it outer.
 
-The chain is sugar for the binder — `x and then .f()` and `x and let v in v.f()` have the same map type and value — so the chain can always be expanded when a name helps.
+The chain is sugar for the binder — `x and then .f()` and `x and let v in { v.f() }` have the same map type and value — so the chain can always be expanded when a name helps.
 
 Exactly nested receivers expose one-layer escape methods:
 `Option[Option[T]].flatten(): Option[T]` and
@@ -1564,14 +1564,14 @@ whole flow expression before continuing:
 let parsed = (source and then .parse()).flatten();
 ```
 
-The binder shares a lambda's **body extent**, not a lambda's control boundary. It is inline control flow: it does not form a closure, does not apply lambda capture rules, and `return`, `break`, and `continue` keep their enclosing function or loop targets.
+The binder is inline control flow in an ordinary block. It does not form a closure, does not apply lambda capture rules, and `return`, `break`, and `continue` keep their enclosing function or loop targets.
 
 `or else` takes a fallback value, which needs no name in the common case. When the fallback must look at the error, bind it:
 
-- `or let e in body` — `e` is the `Error` value. **`Result` only**: `None` has no payload, so the binder form on `Option` is an error.
+- `or let e in { body }` — `e` is the `Error` value. **`Result` only**: `None` has no payload, so the binder form on `Option` is an error.
 - The fallback's type is the left operand's **payload** type: with `x Option[T]`, `x or else d` makes `d` a `T`, not an `Option[T]`.
 
-Precedence follows the parser: short `and then` links bind tighter than `or else` / `or return`, while `and let` and `or let` own complete-expression bodies. The flow layer as a whole does not mix with logical `and` / `or` without parentheses — see [Operator Precedence](#operator-precedence).
+Precedence follows the parser: short `and then` links bind tighter than `or else` / `or return`, while `and let` and `or let` own explicit block bodies. The flow layer as a whole does not mix with logical `and` / `or` without parentheses — see [Operator Precedence](#operator-precedence).
 
 ```koral
 let opt = Option[Int].Some(42);
@@ -1580,14 +1580,14 @@ let val = opt or else 0;           // 42 (because opt is Some)
 let none = Option[Int].None();
 let val2 = none or else 0;         // 0 (because none is None)
 
-let mapped = opt and let v in v * 2;  // Some(84)
+let mapped = opt and let v in { v * 2 };  // Some(84)
 
 // Every successful transform is mapped once. A transform that returns Option
 // therefore makes Option[Option[Int]]; flatten it when continuation needs the
 // inner Int.
 let half(x: Int): Option[Int] =
     if x % 2 == 0 then Option[Int].Some(x / 2) else Option[Int].None();
-let nested = opt and let v in half(v);     // type Option[Option[Int]]
+let nested = opt and let v in { half(v) };     // type Option[Option[Int]]
 let chained = nested.flatten();             // Some(21) — type Option[Int]
 
 // The chain form has the same map-only rule.
@@ -1601,7 +1601,7 @@ let title = cfg and then .window.title or else "none";   // "untitled"
 
 // Naming the error on a Result.
 let parsed = Result[String].Error("bad input");
-let shown = parsed or let e in e.message();          // "bad input"
+let shown = parsed or let e in { e.message() };          // "bad input"
 
 let load_port(path: String): Result[Int] = {
     let text = read_text_file(path) or return;
@@ -1956,7 +1956,9 @@ become `Int`, so `sum` remains available and is checked again at each call site.
 
 ```koral
 given[T: Any] Option[T] {
-    public map[U: Any](self, f: (T) -> U): Option[U] = self and let v in f(v);
+    public map[U: Any](self, f: (T) -> U): Option[U] = self and let v in {
+        f(v)
+    };
 };
 ```
 
@@ -2338,7 +2340,7 @@ remain ordinary immutable fields. Taking the address of a mutable field remains
 refused, as the pointer would escape the lock protocol.
 
 The lock is reentrant for the same object and the same thread: nested
-`locked name as inner in ...` blocks are allowed. The body does not provide
+`locked name as inner in { ... }` blocks are allowed. The body does not provide
 condition variables; waiting/waking uses `MutexCondvar`, `Channel`, or another
 sync primitive. Return/break/continue paths release explicit locks before
 leaving the body scope.
@@ -2349,8 +2351,8 @@ use `AtomicCell.update_and_get` or `Mutex`.
 
 What object locks deliberately do **not** promise — the same boundary Rust, Go, and Swift draw:
 
-- **No cross-access atomicity outside an explicit lock.** One access — one read or one write — is the default atomicity unit. A compound operation across accesses is not atomic: `x.f = x.f + 1` is a read and a write. Use `locked <object> as <name> in <body>` for a reentrant object-critical section. For wider cross-object or application-defined atomic steps, use `AtomicCell.update_and_get`, or keep the state under a `Mutex` of your own in an `unsafe` form.
-- **Explicit lock scope is name-scoped.** Only the exact binder name may access mutable fields inside `locked ... as name in ...`; passing it to another variable does not grant alias access. There are no condition variables in the lock block.
+- **No cross-access atomicity outside an explicit lock.** One access — one read or one write — is the default atomicity unit. A compound operation across accesses is not atomic: `x.f = x.f + 1` is a read and a write. Use `locked <object> as <name> in { ... }` for a reentrant object-critical section. For wider cross-object or application-defined atomic steps, use `AtomicCell.update_and_get`, or keep the state under a `Mutex` of your own in an `unsafe` form.
+- **Explicit lock scope is name-scoped.** Only the exact binder name may access mutable fields inside `locked ... as name in { ... }`; passing it to another variable does not grant alias access. There are no condition variables in the lock block.
 - **No deadlock freedom.** Short locks can still deadlock against `std` locks through user code.
 - **No memory-ordering promises** beyond sequential consistency for these accesses and what the atomic APIs state.
 
@@ -4357,7 +4359,7 @@ let tags: Set[String] = ["koral", "lang"];
 
 // Option + or else / and then
 let port = Option[Int].Some(8080) or else 80;
-let doubled = Option[Int].Some(21) and let v in v * 2;
+let doubled = Option[Int].Some(21) and let v in { v * 2 };
 
 // or return
 let read_number(path: String): Result[Int] = {

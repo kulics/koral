@@ -976,26 +976,26 @@ y >>= 2;     // y = y >> 2
 因此 `a == b or else c` 按 `(a == b) or else c` 分组，绝不是 `a == (b or else c)`；
 `opt or else x == y` 按 `opt or else (x == y)` 分组。
 
-- `f() and let v in g(v) or else h()` 按 `f() and let v in (g(v) or else h())` 分组：绑定体和 lambda body 一样拥有完整表达式。
-- `(f() and let v in g(v)) or else h()` 会显式结束绑定体，让 `or else` 属于外层流程。
+- `f() and let v in { g(v) or else h() }` 把兜底明确留在绑定块内。
+- `(f() and let v in { g(v) }) or else h()` 结束块和完整流程后，让 `or else` 属于外层流程。
 - `a or b and c` 按 `a or (b and c)` 分组——逻辑接逻辑，合法。
 - `a and (b or else c)` —— 合法，语义就是它。
 - `(a and b) or else c` —— 合法，语义是另一回事。
 - `a and b or else c` —— **拒绝**。它看起来像 `(a and b) or else c`，实际会按 `a and (b or else c)` 分组；两者都不是这行字面读起来的意思，所以用括号说清楚。
-- `opt and let v in v == 1 and false` —— 合法，逻辑链整体属于绑定体。
+- `opt and let v in { v == 1 and false }` —— 合法，逻辑链整体属于绑定块。
 
 ```koral
 let opt: Option[Int] = Option[Int].Some(1);
 let ready: Bool = true;
 
-// 先显式结束变换，再应用外层兜底：
-let inLayer = (opt and let v in v * 2) or else 0;   // 2
+// 先结束变换块，再应用外层兜底：
+let inLayer = (opt and let v in { v * 2 }) or else 0;   // 2
 
-// 完整逻辑表达式就是绑定体：
-let good = opt and let v in v == 1 and false;   // Some(false)
+// 完整逻辑表达式就是绑定块的尾表达式：
+let good = opt and let v in { v == 1 and false };   // Some(false)
 
 // 逻辑 `and` 的右侧要的是流程结果——显式写出来：
-let good2 = ready and ((opt and let v in v > 0) or else false);   // true
+let good2 = ready and ((opt and let v in { v > 0 }) or else false);   // true
 ```
 
 这与有 `??` 的语言里 `??` 的规矩一致：值兜底是一个清晰的中间层，不加括号就不与布尔逻辑拼接。注意 `(ready and opt)` 并不是混用写法的修法：`and` 两侧都要求 `Bool`，流程结果必须先归约成 `Bool`（如 `good2`）才能参与逻辑 `and`。
@@ -1022,7 +1022,7 @@ let p = Point(trace(9), trace(10));   // [9][10]
 
 // 短路：左侧已决定结果时右侧从不运行。
 let e = traceb(false) and traceb(true);   // 只有 [false 侧]
-let f = opt_none and let v in trace(v);   // 跳过变换体
+let f = opt_none and let v in { trace(v) };   // 跳过变换块
 let g = opt_some or else trace(12);       // 跳过默认值
 ```
 
@@ -1493,12 +1493,11 @@ Koral 为 `Option` 和 `Result` 类型提供三个特殊操作符：
   `config and then .window.title` 对 `config` 做一次省略接收者的 map，结果只包一层。
   这里的前导点一律是被解包值的成员（不再是 implicit member 构造）。
   链式是完整后缀链：`.f(x).g`、`.f()[0]`。
-- **绑定** —— `and let v in 体`：为一个**完整表达式体**命名被解包的值，体的解析范围与 lambda
-  body 相同。`in` 后面的 `or else` 属于体内：`x and let v in v * 2 or else 0` 是
-  `x and let v in (v * 2 or else 0)`。要让兜底属于外层，写
-  `(x and let v in v * 2) or else 0`。
+- **绑定** —— `and let v in { 体 }`：在显式块里为被解包的值命名。块内的
+  flow / 逻辑表达式都明确属于该体。`x and let v in { v * 2 or else 0 }`
+  把兜底留在绑定内；`(x and let v in { v * 2 }) or else 0` 则让它属于外层。
 
-链式是绑定的语法糖——`x and then .f()` 与 `x and let v in v.f()` 的 map 类型与取值完全相同
+链式是绑定的语法糖——`x and then .f()` 与 `x and let v in { v.f() }` 的 map 类型与取值完全相同
 ——需要名字时随时可以展开。
 
 恰好嵌套一层的接收者提供单层出口：
@@ -1510,18 +1509,18 @@ Koral 为 `Option` 和 `Result` 类型提供三个特殊操作符：
 let parsed = (source and then .parse()).flatten();
 ```
 
-绑定只沿用 lambda 的**body 范围**，不建立 lambda 的控制边界。它不是闭包，不适用 lambda
-捕获规则；`return`、`break`、`continue` 仍指向所在函数或循环。
+绑定是在普通块中执行的内联控制流。它不是闭包，不适用 lambda 捕获规则；
+`return`、`break`、`continue` 仍指向所在函数或循环。
 
 `or else` 给的是兜底值，通常不需要名字。要查看错误时再绑定：
 
-- `or let e in 体` —— `e` 是 `Error` 值。**仅 `Result`**：`None` 没有载荷，
+- `or let e in { 体 }` —— `e` 是 `Error` 值。**仅 `Result`**：`None` 没有载荷，
   所以 `Option` 上写绑定形式是错误。
 - 兜底值的类型是左操作数的**载荷**类型：`x Option[T]` 时 `x or else d` 里的 `d` 是 `T`，
   不是 `Option[T]`。
 
 其优先级与解析器一致：短链式 `and then` 比 `or else` / `or return` 更紧；`and let` 与
-`or let` 各自拥有完整表达式体。流程层整体不与逻辑 `and` / `or` 隐式混用，跨层必须加括号——见[运算符优先级](#运算符优先级)。
+`or let` 各自拥有显式块体。流程层整体不与逻辑 `and` / `or` 隐式混用，跨层必须加括号——见[运算符优先级](#运算符优先级)。
 
 ```koral
 let opt = Option[Int].Some(42);
@@ -1530,13 +1529,13 @@ let val = opt or else 0;           // 42（因为 opt 是 Some）
 let none = Option[Int].None();
 let val2 = none or else 0;         // 0（因为 none 是 None）
 
-let mapped = opt and let v in v * 2;  // Some(84)
+let mapped = opt and let v in { v * 2 };  // Some(84)
 
 // 每次成功变换都恰好包一层。变换体返回 Option 时得到 Option[Option[Int]]，
 // 需要继续使用内层载荷时显式 flatten。
 let half(x: Int): Option[Int] =
     if x % 2 == 0 then Option[Int].Some(x / 2) else Option[Int].None();
-let nested = opt and let v in half(v);     // 类型是 Option[Option[Int]]
+let nested = opt and let v in { half(v) };     // 类型是 Option[Option[Int]]
 let chained = nested.flatten();             // Some(21) —— 类型是 Option[Int]
 
 // 链式形态遵循完全相同的 map-only 规则。
@@ -1550,7 +1549,7 @@ let title = cfg and then .window.title or else "none";   // "untitled"
 
 // 为 Result 的错误命名。
 let parsed = Result[String].Error("bad input");
-let shown = parsed or let e in e.message();          // "bad input"
+let shown = parsed or let e in { e.message() };          // "bad input"
 
 let load_port(path: String): Result[Int] = {
     let text = read_text_file(path) or return;
@@ -1877,7 +1876,9 @@ given[T: Add[T] and Zero, R: Iterator[T]] LazyView[T, R] {
 
 ```koral
 given[T: Any] Option[T] {
-    public map[U: Any](self, f: (T) -> U): Option[U] = self and let v in f(v);
+    public map[U: Any](self, f: (T) -> U): Option[U] = self and let v in {
+        f(v)
+    };
 };
 ```
 
@@ -2243,8 +2244,8 @@ locked c as name in {
 
 对象锁刻意**不**承诺下面这些——Rust、Go、Swift 划的是同一条边界：
 
-- **显式锁外没有跨访问原子性。** 原子性单位默认是「一次访问」——一次读或一次写。跨访问的复合操作不具原子性：`x.f = x.f + 1` 是一次读加一次写。需要对象级关键区时使用可重入语法 `locked <object> as <name> in <body>`。确实需要更宽的跨对象或应用级原子步骤时，用 `AtomicCell.update_and_get`，或把状态放进你自己管的 `Mutex`（`unsafe` 形态）。
-- **显式锁作用域只认 binder 名。** 只有 `locked ... as name in ...` 中精确的 binder 名可以在 body 内读写该对象的 mutable 字段；传给别名变量不会继承权限。锁块不提供条件变量。
+- **显式锁外没有跨访问原子性。** 原子性单位默认是「一次访问」——一次读或一次写。跨访问的复合操作不具原子性：`x.f = x.f + 1` 是一次读加一次写。需要对象级关键区时使用可重入语法 `locked <object> as <name> in { ... }`。确实需要更宽的跨对象或应用级原子步骤时，用 `AtomicCell.update_and_get`，或把状态放进你自己管的 `Mutex`（`unsafe` 形态）。
+- **显式锁作用域只认 binder 名。** 只有 `locked ... as name in { ... }` 中精确的 binder 名可以在 body 内读写该对象的 mutable 字段；传给别名变量不会继承权限。锁块不提供条件变量。
 - **没有死锁自由。** 短锁仍可能经由用户代码和 `std` 的锁互相死锁。
 - **这些访问的顺序一致性与原子 API 声明之外，没有额外内存序承诺。**
 
@@ -4073,7 +4074,7 @@ let tags: Set[String] = ["koral", "lang"];
 
 // Option + or else / and then
 let port = Option[Int].Some(8080) or else 80;
-let doubled = Option[Int].Some(21) and let v in v * 2;
+let doubled = Option[Int].Some(21) and let v in { v * 2 };
 
 // or return
 let read_number(path: String): Result[Int] = {
